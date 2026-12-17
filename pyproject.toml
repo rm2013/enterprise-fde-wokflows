@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "enterprise-fde-workflows"
+version = "0.1.0"
+description = "Hybrid deterministic + long-context agentic workflow blueprints"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.7.0",
+    "pydantic-settings>=2.2.0",
+    "openai>=1.30.0",
+    "duckdb>=1.0.0",
+    "python-dotenv>=1.0.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.2.0",
+    "ruff>=0.4.0",
+    "mypy>=1.10.0",
+]
+
+[tool.pytest.ini_options]
+addopts = ["--import-mode=importlib"]
+testpaths = [
+    "packages/facility-lease-readiness/tests",
+    "packages/construction-draw-auditor/tests",
+    "packages/site-grid-triage-engine/tests",
+]
+pythonpath = [
+    "packages/facility-lease-readiness/src",
+    "packages/construction-draw-auditor/src",
+    "packages/site-grid-triage-engine/src",
+    "shared/src",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
