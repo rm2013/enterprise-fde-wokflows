@@ -190,6 +190,161 @@ def test_site_rejection_rows_show_expected_and_observed():
     assert "acreage 9 ac < 10.0 ac" in finding.message
 
 
+def test_site_shortlist_orders_stage_two_winners_before_stage_one_reject():
+    adapter = SiteTriageAdapter()
+    case = next(c for c in adapter.seed_cases() if c.case_id == "site-001")
+    findings = adapter.run(case.payload).findings
+    assert [finding.subject for finding in findings] == ["P-1", "P-2", "P-3"]
+    assert [finding.status for finding in findings] == [
+        "POWERED_SHELL",
+        "INFILL_FULFILLMENT_HUB",
+        "REJECT",
+    ]
+    assert findings[-1].sort_rank > findings[0].sort_rank
+
+
+def test_site_stage_two_rows_carry_expected_and_observed():
+    adapter = SiteTriageAdapter()
+    case = next(c for c in adapter.seed_cases() if c.case_id == "site-001")
+    by_subject = {finding.subject: finding for finding in adapter.run(case.payload).findings}
+    assert by_subject["P-1"].expected == ">= 20 ac, <= 24 mo grid, water ok"
+    assert by_subject["P-1"].observed == "25 mo grid (15 MW bridge), closed-loop cooling"
+    assert by_subject["P-2"].expected == ">= 20 ac for DC, <= 36 mo lease"
+    assert by_subject["P-2"].observed == "12 ac (<20 ac DC min), 0 MW bridge"
+
+
+def test_site_shortlist_routes_to_long_context():
+    adapter = SiteTriageAdapter()
+    case = next(c for c in adapter.seed_cases() if c.case_id == "site-001")
+    routing = adapter.run(case.payload).routing
+    assert routing.tier == "LONG_CONTEXT"
+    assert routing.estimated_tokens == 1_240_000
+
+
+def test_no_viable_batch_skips_the_long_context_corpus():
+    adapter = SiteTriageAdapter()
+    case = next(c for c in adapter.seed_cases() if c.case_id == "site-002")
+    assert adapter.run(case.payload).routing.tier == "STANDARD"
+
+
+def test_site_flags_count_stage_one_filters_instead_of_failing_the_batch():
+    adapter = SiteTriageAdapter()
+    case = next(c for c in adapter.seed_cases() if c.case_id == "site-001")
+    flags = adapter.run(case.payload).flags
+    assert "1_STAGE1_FILTERED" in flags
+    assert "HARD_FILTER_FAILED" not in flags
+
+
+def test_site_shortlist_needs_hitl_and_records_lead_fde_approval(console_url):
+    _, detail = call(console_url, "/api/cases/site-001")
+    assert detail["case"]["status"] == "NEEDS_HITL"
+    assert [action["label"] for action in detail["actions"]] == [
+        "Approve Shortlist",
+        "Flag for Diligence",
+    ]
+
+    status, updated = call(
+        console_url,
+        "/api/cases/site-001/actions",
+        method="POST",
+        body={"action": "APPROVE", "note": "Shortlist accepted"},
+    )
+    assert status == 200
+    assert updated["case"]["status"] == "APPROVED"
+    assert updated["case"]["events"][-1]["action"] == "APPROVE"
+    assert updated["case"]["events"][-1]["actor"] == "Lead FDE"
+    assert "Shortlist accepted" in updated["case"]["events"][-1]["detail"]
+
+
+@pytest.mark.parametrize(
+    "case_id",
+    ["fac-001", "fac-003", "draw-003", "draw-001", "site-001"],
+)
+def test_finding_evidence_carries_document_preview(console_url, case_id):
+    _, detail = call(console_url, f"/api/cases/{case_id}")
+    findings = detail["run"]["findings"]
+    assert findings
+    for finding in findings:
+        evidence = finding["evidence"]
+        assert evidence is not None, finding["rule_id"]
+        assert evidence["source_doc_name"]
+        assert evidence["page_number"] >= 1
+        assert evidence["section_label"]
+        assert evidence["highlighted_span"]
+        assert evidence["surrounding_page_text"]
+        assert evidence["highlighted_span"] in evidence["surrounding_page_text"]
+
+
+def test_verify_action_records_ground_truth_and_reruns_rules(console_url):
+    status, updated = call(
+        console_url,
+        "/api/cases/fac-001/actions",
+        method="POST",
+        body={
+            "action": "VERIFY",
+            "values": {"certified_panel_amps": "250"},
+            "page_number": 7,
+        },
+    )
+    assert status == 200
+    assert updated["case"]["status"] == "APPROVED"
+    assert updated["run"]["decision"] == "READY"
+    event = updated["case"]["events"][-1]
+    assert event["action"] == "VERIFIED_CITATION"
+    assert event["actor"] == "Lead FDE"
+    assert event["detail"] == "on Page 7"
+
+
+def test_verify_action_keeps_case_open_when_rules_still_fail(console_url):
+    _, updated = call(
+        console_url,
+        "/api/cases/fac-001/actions",
+        method="POST",
+        body={
+            "action": "VERIFY",
+            "values": {"certified_panel_amps": "50"},
+            "page_number": 7,
+        },
+    )
+    assert updated["case"]["status"] == "NEEDS_HITL"
+    assert updated["run"]["decision"] == "NOT_READY"
+    assert updated["case"]["events"][-1]["action"] == "VERIFIED_CITATION"
+
+
+def test_verify_confidence_flips_low_confidence_case(console_url):
+    _, updated = call(
+        console_url,
+        "/api/cases/fac-003/actions",
+        method="POST",
+        body={"action": "VERIFY", "values": {"confidence": "0.95"}, "page_number": 1},
+    )
+    assert updated["case"]["status"] == "APPROVED"
+    assert updated["run"]["decision"] == "READY"
+
+
+def test_verify_lien_waiver_resolution_records_page(console_url):
+    status, updated = call(
+        console_url,
+        "/api/cases/draw-001/actions",
+        method="POST",
+        body={"action": "VERIFY", "values": {"lien_waiver": ""}, "page_number": 2},
+    )
+    assert status == 200
+    assert updated["case"]["status"] == "APPROVED"
+    assert updated["case"]["events"][-1]["detail"] == "on Page 2"
+
+
+def test_verify_requires_confirmed_values(console_url):
+    status, body = call(
+        console_url,
+        "/api/cases/fac-001/actions",
+        method="POST",
+        body={"action": "VERIFY"},
+    )
+    assert status == 400
+    assert "values" in body["error"]
+
+
 def test_draw_financials_are_currency_formatted(console_url):
     _, detail = call(console_url, "/api/cases/draw-003")
     metrics = detail["run"]["metrics"]
@@ -225,7 +380,7 @@ def test_facility_fixture_uses_realistic_clear_height(console_url):
 def test_facility_evidence_has_page_level_citations(console_url):
     _, detail = call(console_url, "/api/cases/fac-003")
     evidence = detail["run"]["evidence"]
-    assert {item["page_number"] for item in evidence} == {4, 6, 7, 9}
+    assert {item["page_number"] for item in evidence} == {4, 6, 7, 42}
     assert all(item["source_doc_id"] == "lease-001" for item in evidence)
 
 

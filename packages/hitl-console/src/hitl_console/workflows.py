@@ -31,6 +31,7 @@ from draw_auditor.services.ledger_reconciler import (
 )
 from lease_readiness.models import contracts as lease
 from lease_readiness.services.rules_engine import (
+    RULE_EXTRACTION_CONFIDENCE,
     compute_ev_amps,
     resolve_clear_height_ft,
     resolve_panel_amps,
@@ -38,6 +39,10 @@ from lease_readiness.services.rules_engine import (
 from lease_readiness.workflow.orchestrator import run_readiness_workflow
 from shared.model_router import route_tier, routed_model
 from site_triage.models import triage_schemas as triage
+from site_triage.services.corpus_synthesizer import (
+    DEFAULT_TOKEN_BUDGET,
+    synthesize_corpus,
+)
 from site_triage.workflow.triage_pipeline import run_triage_pipeline
 
 from hitl_console.models import (
@@ -138,7 +143,14 @@ def _unique_evidence(items: list[EvidenceView]) -> list[EvidenceView]:
     return unique
 
 
-def _basis_evidence(label: str, basis: Any) -> EvidenceView | None:
+def _basis_evidence(
+    label: str,
+    basis: Any,
+    *,
+    source_doc_name: str | None = None,
+    section_label: str | None = None,
+    surrounding_page_text: str | None = None,
+) -> EvidenceView | None:
     span = getattr(basis, "source_span", None)
     if span is None:
         return None
@@ -147,6 +159,10 @@ def _basis_evidence(label: str, basis: Any) -> EvidenceView | None:
         source_doc_id=span.source_doc_id,
         page_number=span.page_number,
         evidence_span=span.evidence_span,
+        source_doc_name=source_doc_name,
+        section_label=section_label,
+        highlighted_span=span.evidence_span,
+        surrounding_page_text=surrounding_page_text,
     )
 
 
@@ -172,7 +188,10 @@ def _case(
 
 
 def _finding_view(
-    finding: Any, *, fmt_value: Callable[[Any], str] = _fmt
+    finding: Any,
+    *,
+    fmt_value: Callable[[Any], str] = _fmt,
+    evidence: EvidenceView | None = None,
 ) -> FindingView:
     expected = getattr(finding, "expected", None)
     if expected is None:
@@ -186,7 +205,11 @@ def _finding_view(
         message=finding.message,
         expected=fmt_value(expected) if expected is not None else None,
         observed=fmt_value(observed) if observed is not None else None,
-        evidence=_basis_evidence(finding.rule_id, getattr(finding, "basis", None)),
+        evidence=(
+            evidence
+            if evidence is not None
+            else _basis_evidence(finding.rule_id, getattr(finding, "basis", None))
+        ),
     )
 
 
@@ -216,6 +239,131 @@ _FACILITY_FIELD_MAP = {
 }
 
 
+_LEASE_DOC_NAME = "LEASE-ORD-104.pdf"
+
+#: Reviewer-facing page previews for lease citations, keyed by page number.
+_LEASE_PAGE_META: dict[int, tuple[str, str]] = {
+    4: (
+        "Exhibit A - Racking Clearance",
+        (
+            "EXHIBIT A - PREMISES AND RACKING CLEARANCE\n\n"
+            "The Premises consist of approximately 48,000 rentable square feet "
+            "within the warehouse improvements located at 400 Industrial Way, "
+            "together with the exclusive loading apron shown on Schedule A-1. "
+            "Tenant's operations include palletized racking in the warehouse area.\n\n"
+            "Tenant shall maintain a minimum aisle width of twelve (12) feet "
+            "between racking rows. Tenant requires a minimum clear height of "
+            "eight (8) feet for racking. Any racking configuration exceeding the "
+            "clear height certified by Landlord requires Landlord's prior written "
+            "approval, which shall not be unreasonably withheld.\n\n"
+            "Landlord makes no representation regarding the structural capacity "
+            "of the roof deck for suspended loads. Tenant is responsible for "
+            "obtaining any permits required for its racking installation."
+        ),
+    ),
+    6: (
+        "Exhibit B - Parking and EV Provisions",
+        (
+            "EXHIBIT B - PARKING AND ELECTRIC VEHICLE PROVISIONS\n\n"
+            "Tenant has the exclusive use of twenty (20) surface parking stalls "
+            "on the east apron and non-exclusive use of the visitor lot. Tenant "
+            "may install up to four (4) Level 2 EV chargers in the parking area. "
+            "Installation is subject to Landlord's approval of the electrical "
+            "design and a separate submeter.\n\n"
+            "Chargers shall be served from the tenant electrical room. Landlord "
+            "shall not be obligated to increase the service capacity to the "
+            "Premises on account of Tenant's EV charging equipment. Tenant bears "
+            "the cost of any transformer or panel upgrade required for the "
+            "chargers.\n\n"
+            "Tenant shall remove all charging equipment at expiration and restore "
+            "the parking surface to its original condition, ordinary wear and "
+            "tear excepted."
+        ),
+    ),
+    7: (
+        "Section 6.2 - Electrical Service",
+        (
+            "SECTION 6.2 - ELECTRICAL SERVICE\n\n"
+            "Landlord shall provide 200 A, 208/120 V electrical service to the "
+            "premises. The service shall be delivered to a tenant-owned main "
+            "distribution panel located in the electrical room adjacent to the "
+            "loading dock.\n\n"
+            "Tenant shall not install equipment that causes the connected load "
+            "to exceed the service capacity. If Tenant's licensed engineer "
+            "determines that additional capacity is required, Tenant may request "
+            "an upgrade in writing; any upgrade is subject to Landlord's approval "
+            "and to the availability of utility capacity.\n\n"
+            "Landlord does not warrant the condition of the utility transformer "
+            "serving the building. Any outage caused by the utility provider is "
+            "excluded from the services Landlord is obligated to furnish under "
+            "this Section."
+        ),
+    ),
+    42: (
+        "Exhibit B - Warehouse Premises",
+        (
+            "EXHIBIT B - WAREHOUSE PREMISES\n\n"
+            "Warehouse clear height is thirty-six (36) feet under the roof deck. "
+            "The clear height is not uniform: the sprinkler mains at the north "
+            "bay reduce the available height by approximately eighteen (18) "
+            "inches.\n\n"
+            "Tenant shall not suspend any equipment from the roof joists without "
+            "Landlord's written consent and a structural review. Tenant's racking "
+            "and conveyor plans must be stamped by a licensed engineer when they "
+            "exceed the eight (8) foot racking height described in Exhibit A.\n\n"
+            "Landlord has not measured the clear height since the loading doors "
+            "were replaced. Tenant may request a field verification at its own "
+            "cost."
+        ),
+    ),
+}
+
+
+def _lease_page_evidence(label: str, page: int, span: str) -> EvidenceView:
+    """Evidence view with a reviewer-facing preview of the cited lease page."""
+    section, page_text = _LEASE_PAGE_META.get(
+        page, ("Lease excerpt", f"[Source page {page}]\n\n{span}")
+    )
+    return EvidenceView(
+        label=label,
+        source_doc_id="lease-001",
+        page_number=page,
+        evidence_span=span,
+        source_doc_name=_LEASE_DOC_NAME,
+        section_label=section,
+        highlighted_span=span,
+        surrounding_page_text=page_text,
+    )
+
+
+def _lease_confidence_evidence(confidence: Any) -> EvidenceView:
+    """Extraction-summary preview for the confidence gate (no lease span)."""
+    value = _fmt(confidence) if confidence not in (None, "") else "0.95"
+    span = f"Average extraction confidence: {value} (threshold 0.85)."
+    return EvidenceView(
+        label="Extraction confidence",
+        source_doc_id="lease-001",
+        page_number=1,
+        evidence_span=span,
+        source_doc_name=_LEASE_DOC_NAME,
+        section_label="Extraction Summary",
+        highlighted_span=span,
+        surrounding_page_text=(
+            "EXTRACTION SUMMARY - LEASE-ORD-104\n\n"
+            "Document: LEASE-ORD-104.pdf (92 pages)\n"
+            "Model: demo-seed extraction pass\n"
+            f"{span}\n\n"
+            "Four fields were extracted with page-level citations: EV charger "
+            "count, lease-stated panel amperage, warehouse clear height and "
+            "required racking clearance. The confidence score is compared with "
+            "the 0.85 readiness threshold; a score below it is escalated for "
+            "human review instead of being auto-approved.\n\n"
+            "Reviewer note: confirm the extraction against the cited pages before "
+            "approving."
+        ),
+    )
+
+
 _LEASE_CITATIONS = {
     "requested_ev_chargers": lease.Citation(
         source_doc_id="lease-001",
@@ -233,7 +381,7 @@ _LEASE_CITATIONS = {
     ),
     "clear_height_ft": lease.Citation(
         source_doc_id="lease-001",
-        page_number=9,
+        page_number=42,
         evidence_span=(
             "Warehouse clear height is thirty-six (36) feet under the roof deck."
         ),
@@ -285,14 +433,27 @@ def _facility_evidence(facts: lease.ExtractedLeaseFacts) -> list[EvidenceView]:
         ("Required clear height", facts.required_clear_height_ft),
     ]
     return [
-        EvidenceView(
-            label=f"{label}: {_fmt(field.value)}",
-            source_doc_id=field.citation.source_doc_id,
-            page_number=field.citation.page_number,
-            evidence_span=field.citation.evidence_span,
+        _lease_page_evidence(
+            f"{label}: {_fmt(field.value)}",
+            field.citation.page_number,
+            field.citation.evidence_span,
         )
         for label, field in fields
     ]
+
+
+def _lease_finding_evidence(
+    finding: lease.Finding, *, confidence: Any
+) -> EvidenceView | None:
+    """Page-level lease preview for a finding, with a confidence fallback."""
+    span = getattr(getattr(finding, "basis", None), "source_span", None)
+    if span is not None:
+        return _lease_page_evidence(
+            finding.rule_id, span.page_number, span.evidence_span
+        )
+    if finding.rule_id == RULE_EXTRACTION_CONFIDENCE:
+        return _lease_confidence_evidence(confidence)
+    return None
 
 
 def _facility_spec(payload: dict[str, Any]) -> lease.FacilitySpec:
@@ -380,7 +541,15 @@ class FacilityReadinessAdapter:
         clear_height = resolve_clear_height_ft(
             payload.get("clear_height_ft"), payload.get("certified_clear_height_ft")
         )
-        findings = [_finding_view(finding) for finding in report.findings]
+        findings = [
+            _finding_view(
+                finding,
+                evidence=_lease_finding_evidence(
+                    finding, confidence=payload.get("confidence")
+                ),
+            )
+            for finding in report.findings
+        ]
         return WorkflowRun(
             decision=report.decision.value,
             summary=report.summary,
@@ -421,11 +590,175 @@ class FacilityReadinessAdapter:
 # ---------------------------------------------------------------------------
 
 
+#: Reviewer-facing page previews for the demo draw package, keyed by doc id.
+_DRAW_PAGES: dict[str, dict[str, Any]] = {
+    "payapp-03": {
+        "doc_name": "AIA-G702-PAYAPP-03.pdf",
+        "page": 1,
+        "section": "G702 - Application and Certificate for Payment",
+        "span": "Retainage withheld this application: $11,500.00.",
+        "page_text": (
+            "AIA DOCUMENT G702 - APPLICATION AND CERTIFICATE FOR PAYMENT\n\n"
+            "TO OWNER: Northline Logistics Partners\n"
+            "FROM CONTRACTOR: Meridian Builders\n"
+            "PROJECT: PROJ-1 - Distribution Center\n"
+            "APPLICATION NO: 3\n"
+            "PERIOD TO: 03/31/2026\n\n"
+            "1. ORIGINAL CONTRACT SUM ................. $1,000,000.00\n"
+            "2. NET CHANGE ORDERS ..................... $        0.00\n"
+            "3. CONTRACT SUM TO DATE .................. $1,000,000.00\n"
+            "4. TOTAL COMPLETED AND STORED TO DATE .... $  110,000.00\n"
+            "5. LESS PREVIOUS CERTIFICATES ............ $   50,000.00\n"
+            "6. RETAINAGE ............................. $   11,500.00\n"
+            "7. TOTAL EARNED LESS RETAINAGE ........... $   98,500.00\n"
+            "8. CURRENT PAYMENT DUE ................... $   48,500.00\n"
+            "9. BALANCE TO FINISH ..................... $  901,500.00\n\n"
+            "Retainage withheld this application: $11,500.00. The Contractor "
+            "certifies that the work covered by this Application has been "
+            "completed in accordance with the Contract Documents and that the "
+            "amounts shown are correct.\n\n"
+            "CERTIFICATE FOR PAYMENT - Amount certified this period: $48,500.00"
+        ),
+    },
+    "contract-01": {
+        "doc_name": "MASTER-AGREEMENT-C-100.pdf",
+        "page": 14,
+        "section": "Article 5 - Payment and Retainage",
+        "span": "Retainage shall be ten percent (10%) of each progress payment.",
+        "page_text": (
+            "MASTER CONSTRUCTION AGREEMENT - C-100\n"
+            "ARTICLE 5 - PAYMENT AND RETAINAGE\n\n"
+            "5.1 Progress Payments. Owner shall pay Contractor monthly, within "
+            "thirty (30) days after certification of each Application for "
+            "Payment, the amount certified less the retainage described in "
+            "Section 5.2.\n\n"
+            "5.2 Retainage. Retainage shall be ten percent (10%) of each progress "
+            "payment. Retainage shall be released upon Substantial Completion and "
+            "Owner's acceptance of the final punch list, subject to the terms of "
+            "Article 9.\n\n"
+            "5.3 Certification. No payment is due unless the Application is "
+            "accompanied by conditional and unconditional lien releases for all "
+            "subcontractors paid in the preceding application, notarized where "
+            "required by statute.\n\n"
+            "5.4 Disputed Amounts. Owner may withhold amounts disputed in good "
+            "faith. Contractor shall receive written notice of any withheld "
+            "amount within ten (10) business days."
+        ),
+    },
+    "sov-01": {
+        "doc_name": "SCHEDULE-OF-VALUES-C-100.pdf",
+        "page": 3,
+        "section": "G703 - Continuation Sheet",
+        "span": "Retainage reported on the individual G703 lines totals $11,000.00",
+        "page_text": (
+            "G703 - CONTINUATION SHEET\n"
+            "Application No. 3 - Period to 03/31/2026\n\n"
+            "LINE     DESCRIPTION    SCHEDULED VALUE   PREVIOUS     CURRENT      "
+            "TOTAL        BALANCE\n"
+            "01-100   Concrete        $100,000.00      $80,000.00   $15,000.00  "
+            "$95,000.00   $5,000.00\n"
+            "02-200   Electrical      $ 50,000.00      $10,000.00   $ 5,000.00  "
+            "$15,000.00   $35,000.00\n\n"
+            "TOTAL                     $150,000.00      $90,000.00   $20,000.00  "
+            "$110,000.00  $40,000.00\n\n"
+            "Retainage reported on the individual G703 lines totals $11,000.00 "
+            "(Line 01-100: $9,500.00; Line 02-200: $1,500.00)."
+        ),
+    },
+    "prior-payment-01": {
+        "doc_name": "LIEN-WAIVER-LOG-DRAW-02.pdf",
+        "page": 2,
+        "section": "Draw 2 - Vendor Payments and Releases",
+        "span": (
+            "The SUB-1 unconditional progress waiver for $20,000.00 remains "
+            "outstanding."
+        ),
+        "page_text": (
+            "DRAW 2 - VENDOR PAYMENT REGISTER AND LIEN RELEASES\n"
+            "Project: PROJ-1 - Distribution Center\n"
+            "Draw 2 period end: 02/28/2026\n\n"
+            "Vendor   Payment       Paid on       Release received\n"
+            "SUB-1    $20,000.00    2026-02-28    Unconditional progress waiver - "
+            "not received\n"
+            "SUB-2    $ 8,400.00    2026-02-27    Unconditional progress waiver - "
+            "received, notarized\n\n"
+            "Notes: Draw 3 may not be certified while any vendor paid in Draw 2 "
+            "lacks an unconditional, notarized release through the Draw 2 period "
+            "end. The SUB-1 unconditional progress waiver for $20,000.00 remains "
+            "outstanding.\n\n"
+            "Prepared by: Accounts Payable, Meridian Builders        Page 2 of 4"
+        ),
+    },
+    "waiver-01": {
+        "doc_name": "UNCONDITIONAL-WAIVER-SUB-1-DRAW-02.pdf",
+        "page": 1,
+        "section": "Unconditional Progress Waiver",
+        "span": (
+            "Subcontractor SUB-1 unconditionally waives lien rights through "
+            "02/28/2026 for $20,000.00."
+        ),
+        "page_text": (
+            "UNCONDITIONAL WAIVER AND RELEASE ON PROGRESS PAYMENT\n\n"
+            "Project: PROJ-1 - Distribution Center\n"
+            "Subcontractor: SUB-1\n"
+            "Through date: 02/28/2026\n\n"
+            "Subcontractor SUB-1 unconditionally waives lien rights through "
+            "02/28/2026 for $20,000.00. This waiver covers work performed and "
+            "materials furnished through the through date, except for retainage "
+            "and any disputed claims listed below.\n\n"
+            "Disputed claims: none.\n"
+            "Notarized: yes - acknowledged before me on 03/02/2026."
+        ),
+    },
+}
+
+
+def _draw_page(doc_id: str) -> dict[str, Any]:
+    return _DRAW_PAGES.get(
+        doc_id,
+        {
+            "doc_name": f"{doc_id.upper()}.pdf",
+            "page": 1,
+            "section": "Draw package document",
+            "span": "Demo draw document excerpt.",
+            "page_text": (
+                "DRAW PACKAGE DOCUMENT\n\nDemo draw document excerpt."
+            ),
+        },
+    )
+
+
 def _draw_citation(doc_id: str) -> draw.Citation:
+    page = _draw_page(doc_id)
     return draw.Citation(
         source_doc_id=doc_id,
-        page_number=1,
-        evidence_span="Demo draw document excerpt.",
+        page_number=page["page"],
+        evidence_span=page["span"],
+    )
+
+
+def _draw_evidence(
+    label: str, doc_id: str, span: str, page_number: int | None = None
+) -> EvidenceView:
+    page = _draw_page(doc_id)
+    return EvidenceView(
+        label=label,
+        source_doc_id=doc_id,
+        page_number=page_number or page["page"],
+        evidence_span=span,
+        source_doc_name=page["doc_name"],
+        section_label=page["section"],
+        highlighted_span=span,
+        surrounding_page_text=page["page_text"],
+    )
+
+
+def _draw_finding_evidence(finding: draw.Finding) -> EvidenceView | None:
+    span = getattr(getattr(finding, "basis", None), "source_span", None)
+    if span is None:
+        return None
+    return _draw_evidence(
+        finding.rule_id, span.source_doc_id, span.evidence_span, span.page_number
     )
 
 
@@ -675,7 +1008,11 @@ class DrawAuditAdapter:
 
         pay = _draw_package(payload).pay_application
         findings = [
-            _finding_view(finding, fmt_value=_fmt_money)
+            _finding_view(
+                finding,
+                fmt_value=_fmt_money,
+                evidence=_draw_finding_evidence(finding),
+            )
             for finding in report.findings
         ]
         return WorkflowRun(
@@ -696,8 +1033,7 @@ class DrawAuditAdapter:
                 [
                     evidence
                     for evidence in (
-                        _basis_evidence(f.rule_id, getattr(f, "basis", None))
-                        for f in report.findings
+                        _draw_finding_evidence(f) for f in report.findings
                     )
                     if evidence is not None
                 ]
@@ -760,6 +1096,198 @@ def _parcel_input(data: dict[str, Any]) -> triage.ParcelInput:
     )
 
 
+#: Reviewer-facing page previews for the site corpus, keyed by page number.
+_SITE_PAGE_META: dict[int, dict[str, Any]] = {
+    118: {
+        "doc_id": "water-rights-record",
+        "doc_name": "CEDAR-RIDGE-WATER-ORDINANCE.pdf",
+        "section": "Article XII - Water Service Moratorium",
+        "span": (
+            "No new evaporative cooling load shall be permitted within the "
+            "moratorium area."
+        ),
+        "page_text": (
+            "CITY OF CEDAR RIDGE - WATER SERVICE ORDINANCE\n"
+            "ARTICLE XII - WATER SERVICE MORATORIUM\n\n"
+            "12.1 Findings. The City Council finds that the aquifer serving the "
+            "eastern service area is declining and that new evaporative cooling "
+            "load would impair the reliability of existing service.\n\n"
+            "12.2 Moratorium. No new evaporative cooling load shall be permitted "
+            "within the moratorium area. Closed-loop and air-cooled systems that "
+            "do not increase potable water demand may be permitted by "
+            "administrative approval.\n\n"
+            "12.3 Interconnection. Applicants seeking utility interconnection "
+            "during the moratorium must demonstrate a water-neutral cooling "
+            "design and pay the standard capacity charge. The moratorium remains "
+            "in effect until the Council lifts it by resolution.\n\n"
+            "12.4 Effective Date. This article took effect on January 1, 2026 and "
+            "applies to all applications received on or after that date."
+        ),
+    },
+    42: {
+        "doc_id": "zoning-ordinance",
+        "doc_name": "CEDAR-RIDGE-ZONING-ORDINANCE.pdf",
+        "section": "Section 4.2 - Data Center Overlay District",
+        "span": (
+            "A minimum lot area of twenty (20) acres shall be required for any "
+            "data center use."
+        ),
+        "page_text": (
+            "CITY OF CEDAR RIDGE - MUNICIPAL ZONING ORDINANCE\n"
+            "SECTION 4.2 - DATA CENTER OVERLAY DISTRICT\n\n"
+            "4.2.1 Purpose. The Data Center Overlay District accommodates "
+            "large-footprint computing campuses while protecting adjacent "
+            "industrial uses from noise, light and traffic impacts.\n\n"
+            "4.2.2 Lot Area. A minimum lot area of twenty (20) acres shall be "
+            "required for any data center use. Parcels smaller than twenty (20) "
+            "acres may be approved only for infill fulfillment or light "
+            "industrial use, subject to a conditional use permit.\n\n"
+            "4.2.3 Setbacks. A data center shall maintain a front setback of "
+            "fifty (50) feet and a side and rear setback of thirty (30) feet. "
+            "Screening of mechanical equipment is required along all property "
+            "lines.\n\n"
+            "4.2.4 Utilities. Applications shall include an interconnection "
+            "study from the serving utility and evidence of water availability. "
+            "The City may deny an application where the utility queue exceeds "
+            "thirty-six (36) months."
+        ),
+    },
+    44: {
+        "doc_id": "zoning-ordinance",
+        "doc_name": "CEDAR-RIDGE-ZONING-ORDINANCE.pdf",
+        "section": "Section 3.1 - Industrial District Minimums",
+        "span": "The minimum lot area for any industrial use is ten (10) acres.",
+        "page_text": (
+            "CITY OF CEDAR RIDGE - MUNICIPAL ZONING ORDINANCE\n"
+            "SECTION 3.1 - INDUSTRIAL DISTRICT MINIMUMS\n\n"
+            "3.1.1 Lot Area. The minimum lot area for any industrial use is ten "
+            "(10) acres. Nonconforming lots of record may continue only in "
+            "accordance with Section 9.4.\n\n"
+            "3.1.2 Frontage. Every lot shall have at least one hundred fifty "
+            "(150) feet of frontage on a paved public street.\n\n"
+            "3.1.3 Access. Industrial lots shall take access from a collector or "
+            "arterial street and shall provide a turnaround adequate for emergency "
+            "vehicles.\n\n"
+            "3.1.4 Screening. Outdoor storage and mechanical yards shall be "
+            "screened from adjoining residential districts by an opaque fence or "
+            "landscaped buffer."
+        ),
+    },
+}
+
+#: Which corpus page grounds each parcel's classification.
+_SITE_PARCEL_PAGE = {"P-1": 118, "P-2": 42, "P-3": 44, "P-4": 44}
+
+
+def _site_evidence(assessment: triage.ParcelAssessment) -> EvidenceView | None:
+    page_number = _SITE_PARCEL_PAGE.get(assessment.parcel_id)
+    if page_number is None:
+        return None
+    page = _SITE_PAGE_META[page_number]
+    return EvidenceView(
+        label=f"{assessment.parcel_id} {assessment.classification.value}",
+        source_doc_id=page["doc_id"],
+        page_number=page_number,
+        evidence_span=page["span"],
+        source_doc_name=page["doc_name"],
+        section_label=page["section"],
+        highlighted_span=page["span"],
+        surrounding_page_text=page["page_text"],
+    )
+
+
+#: Reading order on a shortlist: strongest Stage 2 outcome first, Stage 1
+#: rejects last. The UI honours ``FindingView.sort_rank``.
+_CLASSIFICATION_RANK = {
+    triage.SiteClassification.TURNKEY_DC: 0,
+    triage.SiteClassification.POWERED_SHELL: 1,
+    triage.SiteClassification.INFILL_FULFILLMENT_HUB: 2,
+    triage.SiteClassification.REJECT: 3,
+}
+
+_COOLING_LABELS = {
+    triage.CoolingStrategy.EVAPORATIVE: "evaporative cooling",
+    triage.CoolingStrategy.HYBRID: "hybrid cooling",
+    triage.CoolingStrategy.CLOSED_LOOP_AIR_COOLED: "closed-loop cooling",
+}
+
+#: Long-context regulatory/grid corpus backing the routing estimate. Token
+#: counts are explicit ingest estimates; the text is a seeded excerpt.
+_SITE_CORPUS_DOCUMENTS = [
+    {
+        "doc_id": "zoning-ordinance",
+        "doc_type": "ZONING",
+        "title": "Municipal zoning ordinance",
+        "page_count": 400,
+        "text": "[seeded excerpt: municipal zoning ordinance]",
+        "token_estimate": 400_000,
+    },
+    {
+        "doc_id": "water-rights-record",
+        "doc_type": "WATER",
+        "title": "Water rights and moratorium record",
+        "page_count": 180,
+        "text": "[seeded excerpt: water rights and moratorium record]",
+        "token_estimate": 180_000,
+    },
+    {
+        "doc_id": "utility-queue",
+        "doc_type": "UTILITY_QUEUE",
+        "title": "Interconnection queue filings",
+        "page_count": 660,
+        "text": "[seeded excerpt: interconnection queue filings]",
+        "token_estimate": 660_000,
+    },
+]
+
+#: Budget for the seeded corpus: large enough to hold all 1.24M tokens.
+_SITE_CORPUS_BUDGET = 1_500_000
+
+
+def _stage_two_expected(classification: triage.SiteClassification) -> str:
+    """The deterministic Stage 2 specification shown in the EXPECTED column."""
+    if classification is triage.SiteClassification.INFILL_FULFILLMENT_HUB:
+        return (
+            f">= {triage.MIN_DC_ACREAGE.normalize():f} ac for DC, "
+            f"<= {triage.MAX_LEASE_EXPIRATION_MONTHS} mo lease"
+        )
+    return (
+        f">= {triage.MIN_DC_ACREAGE.normalize():f} ac, "
+        f"<= {triage.MICROGRID_TRIGGER_MONTHS} mo grid, water ok"
+    )
+
+
+def _stage_two_observed(
+    parcel: triage.ParcelInput, assessment: triage.ParcelAssessment
+) -> str:
+    """Actual Stage 2 inputs and outcome shown in the OBSERVED column."""
+    bridge = assessment.microgrid_bridge_mw
+    bridge_label = (
+        f"{_fmt(bridge)} MW bridge" if bridge is not None else "bridge unknown"
+    )
+    if assessment.classification is triage.SiteClassification.INFILL_FULFILLMENT_HUB:
+        acreage = f"{parcel.acreage:f} ac"
+        if parcel.acreage < triage.MIN_DC_ACREAGE:
+            acreage += f" (<{triage.MIN_DC_ACREAGE.normalize():f} ac DC min)"
+        return f"{acreage}, {bridge_label}"
+    cooling = _COOLING_LABELS.get(assessment.cooling_strategy, "")
+    grid = (
+        f"{parcel.estimated_interconnection_months} mo grid ({bridge_label})"
+    )
+    if assessment.classification is triage.SiteClassification.POWERED_SHELL:
+        return f"{grid}, {cooling}".rstrip(", ")
+    return f"{parcel.acreage:f} ac, {grid}, {cooling}".rstrip(", ")
+
+
+def _display_flags(flags: list[str], rejected: int) -> list[str]:
+    """Batch-aware labels: a Stage 1 reject is a count, not a batch failure."""
+    label = f"{rejected}_STAGE1_FILTERED"
+    return [
+        label if flag == triage.TriageFlag.HARD_FILTER_FAILED.value else flag
+        for flag in flags
+    ]
+
+
 class SiteTriageAdapter:
     workflow_type = WorkflowType.SITE_TRIAGE
 
@@ -814,8 +1342,12 @@ class SiteTriageAdapter:
                 "site-001",
                 self.workflow_type,
                 "Parcel shortlist - mixed batch",
-                CaseStatus.APPROVED,
-                {"parcels": mixed},
+                CaseStatus.NEEDS_HITL,
+                {
+                    "parcels": mixed,
+                    "corpus_documents": deepcopy(_SITE_CORPUS_DOCUMENTS),
+                    "corpus_token_budget": _SITE_CORPUS_BUDGET,
+                },
                 "Two parcels pass the DuckDB hard filter; one is too small.",
                 now,
             ),
@@ -830,6 +1362,32 @@ class SiteTriageAdapter:
             ),
         ]
 
+    @staticmethod
+    def _corpus_tokens(payload: dict[str, Any], report: triage.TriageReport) -> int:
+        """Long-context prompt estimate; 0 when nothing reached Stage 2."""
+        if not report.passed_hard_filters:
+            return 0
+        documents = [
+            triage.SiteDocument.model_validate(item)
+            for item in payload.get("corpus_documents", [])
+        ]
+        if not documents:
+            return 0
+        survivor = next(
+            (
+                assessment.parcel_id
+                for assessment in report.assessments
+                if assessment.passed_hard_filters
+            ),
+            "batch",
+        )
+        corpus = synthesize_corpus(
+            documents,
+            parcel_id=survivor,
+            token_budget=int(payload.get("corpus_token_budget", DEFAULT_TOKEN_BUDGET)),
+        )
+        return corpus.total_token_estimate
+
     def run(self, payload: dict[str, Any]) -> WorkflowRun:
         parcels = [_parcel_input(item) for item in payload.get("parcels", [])]
         report = run_triage_pipeline(parcels, generated_at=_now())
@@ -837,18 +1395,20 @@ class SiteTriageAdapter:
         counts = report.counts_by_classification
         decision = "SHORTLIST_READY" if report.passed_hard_filters else "NO_VIABLE_PARCELS"
         recommended = (
-            CaseStatus.APPROVED
+            CaseStatus.NEEDS_HITL
             if report.passed_hard_filters
             else CaseStatus.AUTO_REJECTED
         )
         flags = sorted(
             {flag.value for assessment in report.assessments for flag in assessment.flags}
         )
+        rejected = sum(
+            1 for assessment in report.assessments if not assessment.passed_hard_filters
+        )
         findings: list[FindingView] = []
         for assessment in report.assessments:
-            expected = observed = None
+            parcel = inputs[assessment.parcel_id]
             if not assessment.passed_hard_filters:
-                parcel = inputs[assessment.parcel_id]
                 expected = (
                     f">= {triage.MIN_ACREAGE:f} ac, "
                     f"<= {triage.MAX_LEASE_EXPIRATION_MONTHS} mo lease, "
@@ -859,8 +1419,9 @@ class SiteTriageAdapter:
                     f"{parcel.lease_expiration_months} mo lease, "
                     f"{parcel.distance_to_substation_miles:f} mi"
                 )
-            elif assessment.microgrid_bridge_mw is not None:
-                observed = f"microgrid {_fmt(assessment.microgrid_bridge_mw)} MW"
+            else:
+                expected = _stage_two_expected(assessment.classification)
+                observed = _stage_two_observed(parcel, assessment)
             findings.append(
                 FindingView(
                     rule_id="PARCEL-CLASSIFICATION",
@@ -870,8 +1431,23 @@ class SiteTriageAdapter:
                     message=assessment.reason,
                     expected=expected,
                     observed=observed,
+                    evidence=_site_evidence(assessment),
+                    sort_rank=_CLASSIFICATION_RANK[assessment.classification],
                 )
             )
+        findings.sort(
+            key=lambda finding: (
+                finding.sort_rank if finding.sort_rank is not None else 0
+            )
+        )
+        corpus_tokens = self._corpus_tokens(payload, report)
+        site_evidence = [
+            evidence
+            for evidence in (
+                _site_evidence(assessment) for assessment in report.assessments
+            )
+            if evidence is not None
+        ]
         return WorkflowRun(
             decision=decision,
             summary=(
@@ -879,13 +1455,15 @@ class SiteTriageAdapter:
                 "the DuckDB hard filter."
             ),
             recommended_status=recommended,
-            flags=flags,
+            flags=_display_flags(flags, rejected),
             findings=findings,
             summary_line=(
                 f"{report.passed_hard_filters}/{report.total_parcels} parcels passed "
                 "hard filter"
             ),
-            routing=_routing(_payload_tokens(payload)),
+            routing=_routing(
+                corpus_tokens if corpus_tokens else _payload_tokens(payload)
+            ),
             metrics={
                 "Parcels": str(report.total_parcels),
                 "Passed hard filter": str(report.passed_hard_filters),
@@ -896,6 +1474,9 @@ class SiteTriageAdapter:
                 ),
                 "Rejected": str(counts[triage.SiteClassification.REJECT]),
             },
+            evidence=_unique_evidence(site_evidence),
+            approve_label="Approve Shortlist",
+            reject_label="Flag for Diligence",
         )
 
     def resolve(

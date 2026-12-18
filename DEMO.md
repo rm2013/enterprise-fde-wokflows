@@ -38,9 +38,15 @@ resolving cases.
   `NO_VIABLE_PARCELS`, ...) with blocker or flag pills.
 - **KPI cards:** the deterministic math output (amps, clear height, money).
 - **Findings table:** rule id, status, severity, message, EXPECTED vs OBSERVED.
-  Exceptions sort to the top; the toggle switches between
-  `Exceptions only (n)` and `All checks (m)`. Rows with a source citation are
-  clickable and open the evidence modal.
+  Exceptions sort to the top unless the workflow supplies a domain reading
+  order (Site Triage ranks Stage 2 winners above Stage 1 rejects); the toggle
+  switches between `Exceptions only (n)` and `All checks (m)`. Clicking any row
+  with a citation opens the slide-over evidence drawer.
+
+- **Evidence drawer:** document viewer header
+  (`LEASE-ORD-104.pdf • Page 42 • Exhibit B`), the surrounding page text with
+  the verbatim cited span highlighted in amber, and - on NEEDS_HITL cases -
+  editable extracted fields with `Confirm Ground Truth & Re-Run Rules`.
 - **RFIs:** missing fields requested from the submitter, with page-level
   evidence when available.
 - **Audit trail:** timestamped state transitions.
@@ -56,10 +62,13 @@ BLOCKER.
 
 1. Open `EV readiness - low confidence extraction`.
 2. Show the `EXTRACTION-CONFIDENCE` row and the RFI (`verified_extraction`).
-3. Click `Verify & Override Extraction`, review the source evidence, enter
-   `0.95`, submit.
-4. The case flips to **APPROVED** (`READY`) and the audit trail gains a
-   timestamped `RESOLVE` event.
+3. Click `Inspect Source & Verify`, or click the row itself, to open the
+   evidence drawer: `LEASE-ORD-104.pdf • Page 1 • Extraction Summary` with the
+   confidence line highlighted in amber.
+4. Enter `0.95` as the confirmed extraction confidence and click
+   `Confirm Ground Truth & Re-Run Rules`.
+5. The case flips to **APPROVED** (`READY`) and the audit trail gains a
+   timestamped `VERIFIED_CITATION by Lead FDE on Page 1` event.
 
 Talking point: the model output is gated, not trusted; a human verifies against
 the cited source before anything is approved.
@@ -103,13 +112,21 @@ one pay app.
 
 ### 5. The two-stage funnel - `site-001`
 
-1. Open `Parcel shortlist - mixed batch`.
-2. For the rejected parcel, show EXPECTED
+1. Open `Parcel shortlist - mixed batch`: status **NEEDS_HITL** and the
+   routing pill reads
+   `Routed: LONG_CONTEXT • subq-savant-1.4 • ~1,240,000 tokens` (the packed
+   zoning/water/utility corpus), against `STANDARD` on the lease case.
+2. The surviving parcels come first: P-1 (powered shell, EXPECTED
+   `>= 20 ac, <= 24 mo grid, water ok` vs OBSERVED
+   `25 mo grid (15 MW bridge), closed-loop cooling`) and P-2 (infill hub,
+   EXPECTED `>= 20 ac for DC, <= 36 mo lease` vs OBSERVED
+   `12 ac (<20 ac DC min), 0 MW bridge`).
+3. The rejected parcel sits last: EXPECTED
    (`>= 10.0 ac, <= 36 mo lease, <= 3.0 mi`) vs OBSERVED
-   (`9 ac, 48 mo lease, 1.0 mi`) and the message naming the failed limits.
-3. Show the surviving parcels' Stage 2 classifications (powered shell, infill
-   hub) with their power/water reasons.
-4. Approve the shortlist.
+   (`9 ac, 12 mo lease, 1.0 mi`), and the flag reads
+   `1_STAGE1_FILTERED` (one parcel, not the whole batch).
+4. Click `Approve Shortlist`: the case flips to **APPROVED** and the audit
+   trail gains an `APPROVED by Lead FDE` entry with your note.
 
 Talking point: DuckDB hard filters run before any power model or LLM; only
 survivors reach Stage 2.
@@ -129,7 +146,7 @@ reserved for cases that actually need judgement.
 |---|---|
 | EXPECTED / OBSERVED columns | deterministic rules are explicit and auditable |
 | BLOCKER pills, exceptions-first sort | exceptions are the workflow, not an afterthought |
-| Source evidence modal (doc id, page, span) | every extracted field is citation-grounded |
+| Source evidence drawer (document, page, section, highlighted span) | every extracted field is citation-grounded |
 | RFIs with missing fields | abstention over hallucination |
 | Routing pill (tier, model, token estimate) | context-aware model routing at the 100K boundary |
 | Audit trail | every state change is attributable and timestamped |
@@ -153,6 +170,11 @@ curl -s http://127.0.0.1:8080/api/cases/fac-003
 curl -s -X POST http://127.0.0.1:8080/api/cases/fac-003/actions \
   -H 'Content-Type: application/json' \
   -d '{"action": "RESOLVE", "field": "confidence", "value": "0.95"}'
+
+# verify a citation in the evidence drawer; re-runs the deterministic rules
+curl -s -X POST http://127.0.0.1:8080/api/cases/fac-001/actions \
+  -H 'Content-Type: application/json' \
+  -d '{"action": "VERIFY", "values": {"certified_panel_amps": "250"}, "page_number": 7}'
 
 # record a decision
 curl -s -X POST http://127.0.0.1:8080/api/cases/site-001/actions \

@@ -16,7 +16,7 @@ function badge(status) {
 
 function formatTokens(count) {
   if (!Number.isFinite(count)) return String(count);
-  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1)}M`;
+  if (count >= 1_000_000) return count.toLocaleString("en-US");
   if (count >= 1_000) return `${(count / 1_000).toFixed(1)}K`;
   return String(count);
 }
@@ -30,6 +30,14 @@ function isException(finding) {
 
 function sortedFindings(findings) {
   return [...findings].sort((a, b) => {
+    // An adapter-supplied rank is a domain reading order and wins over the
+    // generic exceptions-first sort (e.g. Stage 2 winners before rejects).
+    if (a.sort_rank != null || b.sort_rank != null) {
+      const rank =
+        (a.sort_rank ?? Number.MAX_SAFE_INTEGER) -
+        (b.sort_rank ?? Number.MAX_SAFE_INTEGER);
+      if (rank) return rank;
+    }
     const exception = Number(isException(b)) - Number(isException(a));
     if (exception) return exception;
     const severity = (SEVERITY_RANK[a.severity] ?? 9) - (SEVERITY_RANK[b.severity] ?? 9);
@@ -94,6 +102,25 @@ async function submitAction(caseId, action, value = null, note = null) {
   }
 }
 
+async function submitVerify(caseId, values, pageNumber) {
+  try {
+    const detail = await api(`/api/cases/${encodeURIComponent(caseId)}/actions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        action: "VERIFY",
+        values,
+        page_number: pageNumber,
+      }),
+    });
+    closeDrawer();
+    renderDetail(detail);
+    await loadCases();
+  } catch (error) {
+    window.alert(error.message);
+  }
+}
+
 function performAction(record, action) {
   if (action.kind === "RESOLVE") {
     openResolveModal(record, state.detail.run, action);
@@ -126,6 +153,22 @@ function openModal(html) {
 
 function closeModal() {
   document.getElementById("modal-root").innerHTML = "";
+}
+
+function openDrawer(html) {
+  const root = document.getElementById("drawer-root");
+  root.innerHTML = `<div class="drawer-overlay"><aside class="drawer" role="dialog" aria-modal="true" aria-label="Source evidence">${html}</aside></div>`;
+  const overlay = root.querySelector(".drawer-overlay");
+  overlay.addEventListener("click", (event) => {
+    if (event.target === overlay) closeDrawer();
+  });
+  root.querySelectorAll("[data-close]").forEach((button) => {
+    button.addEventListener("click", closeDrawer);
+  });
+}
+
+function closeDrawer() {
+  document.getElementById("drawer-root").innerHTML = "";
 }
 
 function openResolveModal(record, run, action) {
@@ -179,16 +222,123 @@ function openResolveModal(record, run, action) {
   }
 }
 
-function openEvidenceModal(finding) {
-  openModal(`
-    <div class="modal-head">
-      <h3>${esc(finding.rule_id)}${finding.subject ? ` · ${esc(finding.subject)}` : ""}</h3>
+function openEvidenceDrawer(record, run, finding, actions) {
+  const evidence = finding && finding.evidence;
+  if (!evidence) return;
+  const pageText = evidence.surrounding_page_text || evidence.evidence_span;
+  const span = evidence.highlighted_span || evidence.evidence_span;
+  openDrawer(`
+    <div class="drawer-head">
+      <div>
+        <h3>Source Evidence</h3>
+        ${docViewerHead(evidence)}
+      </div>
       <button class="icon-button" data-close aria-label="Close">×</button>
     </div>
-    <p>${esc(finding.message)}</p>
-    ${evidenceBlock(finding.evidence)}
-    <div class="modal-actions"><button class="action" data-close>Close</button></div>
+    <div class="drawer-finding">
+      <div class="drawer-rule"><code>${esc(finding.rule_id)}</code>${finding.subject ? ` <span class="muted">· ${esc(finding.subject)}</span>` : ""}</div>
+      <div class="drawer-badges">
+        <span class="status ${esc(finding.status.toLowerCase())}">${esc(finding.status)}</span>
+        <span class="pill small">${esc(finding.severity)}</span>
+      </div>
+      <p>${esc(finding.message)}</p>
+      <div class="spec-grid">
+        <div><span class="spec-label">EXPECTED</span><div>${esc(finding.expected ?? "—")}</div></div>
+        <div><span class="spec-label">OBSERVED</span><div>${esc(finding.observed ?? "—")}</div></div>
+      </div>
+    </div>
+    <section class="page-viewer">
+      <div class="page-viewer-label">${esc(evidence.source_doc_name || evidence.source_doc_id)} · page ${esc(evidence.page_number)}</div>
+      <div class="page-text">${highlightSpan(pageText, span)}</div>
+    </section>
+    ${verificationForm(record, run, actions, evidence.page_number)}
   `);
+  bindVerifyForm(record, actions);
+}
+
+function docViewerHead(evidence) {
+  const parts = [
+    evidence.source_doc_name || evidence.source_doc_id,
+    `Page ${evidence.page_number}`,
+    evidence.section_label,
+  ].filter(Boolean);
+  return `<div class="doc-viewer-head">${parts
+    .map((part) => `<span>${esc(part)}</span>`)
+    .join('<span class="doc-sep">•</span>')}</div>`;
+}
+
+function highlightSpan(text, span) {
+  if (!text) return "";
+  if (!span) return esc(text);
+  const index = text.indexOf(span);
+  if (index < 0) return esc(text);
+  return (
+    esc(text.slice(0, index)) +
+    `<mark class="evidence-highlight">${esc(span)}</mark>` +
+    esc(text.slice(index + span.length))
+  );
+}
+
+function fieldPrefill(field, run) {
+  const metric = {
+    confidence: "Extraction confidence",
+    certified_panel_amps: "Available panel (A)",
+    lease_panel_amps: "Available panel (A)",
+  }[field];
+  const value = metric ? run.metrics[metric] : null;
+  return value && value !== "missing" ? value : "";
+}
+
+function verificationForm(record, run, actions, pageNumber) {
+  if (record.status !== "NEEDS_HITL") return "";
+  const resolvable = actions.filter((action) => action.kind === "RESOLVE");
+  if (!resolvable.length) {
+    return `<section class="verify-form">
+      <h4>Human verification</h4>
+      <p class="muted">No extracted fields to correct on this case. Record the decision with <strong>Approve Shortlist</strong> or <strong>Flag for Diligence</strong>.</p>
+    </section>`;
+  }
+  const inputs = resolvable
+    .map((action) => {
+      const id = `verify-${action.field.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+      if (action.requires_value === false) {
+        return `<input type="hidden" data-verify-field="${esc(action.field)}" value="" />
+          <p class="muted"><strong>${esc(action.label)}</strong>: no value needed, the record is generated from the prior draw.</p>`;
+      }
+      return `<label class="field-label" for="${esc(id)}">${esc(action.label)}</label>
+        <input id="${esc(id)}" class="text-input" data-verify-field="${esc(action.field)}" autocomplete="off" value="${esc(fieldPrefill(action.field, run))}" />`;
+    })
+    .join("");
+  return `<form class="verify-form" data-verify-form data-page="${esc(pageNumber)}">
+    <h4>Human verification</h4>
+    <p class="muted">Confirm the ground truth against the highlighted source. Submitting re-runs the deterministic rules.</p>
+    ${inputs}
+    <button type="submit" class="action resolve">Confirm Ground Truth &amp; Re-Run Rules</button>
+  </form>`;
+}
+
+function bindVerifyForm(record, actions) {
+  const form = document.querySelector("[data-verify-form]");
+  if (!form) return;
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const values = {};
+    form.querySelectorAll("[data-verify-field]").forEach((input) => {
+      values[input.dataset.verifyField] = input.value.trim();
+    });
+    const missing = actions.find(
+      (action) =>
+        action.kind === "RESOLVE" &&
+        action.requires_value !== false &&
+        !values[action.field]
+    );
+    if (missing) {
+      const input = form.querySelector(`[data-verify-field="${missing.field}"]`);
+      if (input) input.focus();
+      return;
+    }
+    submitVerify(record.case_id, values, Number(form.dataset.page));
+  });
 }
 
 function findingRow(finding, index) {
@@ -250,13 +400,19 @@ function renderDetail(detail) {
       : '<span class="muted">No flags</span>';
 
   const routing = run.routing
-    ? `<span class="pill routing" title="Estimated prompt size selects the tier; ≥100K tokens routes to the long-context model.">Routed: ${esc(run.routing.tier)} · ${esc(run.routing.model)} · ~${formatTokens(run.routing.estimated_tokens)} tokens</span>`
+    ? `<span class="pill routing" title="Estimated prompt size selects the tier; ≥100K tokens routes to the long-context model.">Routed: ${esc(run.routing.tier)} • ${esc(run.routing.model)} • ~${formatTokens(run.routing.estimated_tokens)} tokens</span>`
     : "";
 
+  const eventLabels = {
+    APPROVE: "APPROVED",
+    REJECT: "REJECTED",
+    REOPEN: "REOPENED",
+    RESOLVE: "RESOLVED",
+  };
   const events =
     record.events
       .map(
-        (event) => `<li><span class="muted">${esc(event.at)}</span> <strong>${esc(event.action)}</strong> ${esc(event.detail)}</li>`
+        (event) => `<li><span class="muted">${esc(event.at)}</span> <strong>${esc(eventLabels[event.action] || event.action)}</strong> <span class="muted">by ${esc(event.actor)}</span> ${esc(event.detail)}</li>`
       )
       .join("") || '<li class="muted">No events yet</li>';
 
@@ -266,6 +422,11 @@ function renderDetail(detail) {
         `<button class="action ${esc(action.kind.toLowerCase())}" data-action="${esc(action.action_id)}">${esc(action.label)}</button>`
     )
     .join("");
+  const inspectable = findings.find((finding) => finding.evidence);
+  const inspectButton =
+    record.status === "NEEDS_HITL" && inspectable
+      ? `<button class="action inspect" data-inspect="${findings.indexOf(inspectable)}">Inspect Source &amp; Verify</button>`
+      : "";
 
   document.getElementById("detail").innerHTML = `
     <div class="detail-head">
@@ -295,7 +456,7 @@ function renderDetail(detail) {
     <ul class="rfi-list">${rfis}</ul>
     <h3>Audit trail</h3>
     <ul class="event-list">${events}</ul>
-    <div class="actions">${actionButtons || '<span class="muted">No actions: this case is a deterministic auto-rejection and is read-only.</span>'}</div>`;
+    <div class="actions">${inspectButton}${actionButtons || '<span class="muted">No actions: this case is a deterministic auto-rejection and is read-only.</span>'}</div>`;
 
   document.querySelectorAll("[data-filter]").forEach((button) => {
     button.addEventListener("click", () => {
@@ -304,8 +465,26 @@ function renderDetail(detail) {
     });
   });
   document.querySelectorAll("tr.clickable").forEach((row) => {
-    row.addEventListener("click", () => openEvidenceModal(findings[Number(row.dataset.finding)]));
+    row.addEventListener("click", () =>
+      openEvidenceDrawer(
+        record,
+        run,
+        findings[Number(row.dataset.finding)],
+        actions
+      )
+    );
   });
+  const inspect = document.querySelector("[data-inspect]");
+  if (inspect) {
+    inspect.addEventListener("click", () =>
+      openEvidenceDrawer(
+        record,
+        run,
+        findings[Number(inspect.dataset.inspect)],
+        actions
+      )
+    );
+  }
   document.querySelectorAll(".action[data-action]").forEach((button) => {
     const action = actions.find((item) => item.action_id === button.dataset.action);
     button.addEventListener("click", () => performAction(record, action));
@@ -313,7 +492,10 @@ function renderDetail(detail) {
 }
 
 document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape") closeModal();
+  if (event.key === "Escape") {
+    closeModal();
+    closeDrawer();
+  }
 });
 
 loadCases()

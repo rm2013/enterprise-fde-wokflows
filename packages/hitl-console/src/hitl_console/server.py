@@ -90,7 +90,7 @@ def _actions_for(run: WorkflowRun, status: CaseStatus) -> list[HitlAction]:
         actions.append(
             HitlAction(
                 action_id="approve",
-                label="Approve",
+                label=run.approve_label,
                 kind=ActionKind.APPROVE,
                 description="Accept the workflow output.",
             )
@@ -98,7 +98,7 @@ def _actions_for(run: WorkflowRun, status: CaseStatus) -> list[HitlAction]:
         actions.append(
             HitlAction(
                 action_id="reject",
-                label="Reject",
+                label=run.reject_label,
                 kind=ActionKind.REJECT,
                 description="Stop the workflow.",
             )
@@ -207,6 +207,7 @@ def create_handler(
                 request = ActionRequest.model_validate(self._read_json())
                 payload = record.payload
                 run: WorkflowRun | None = None
+                event_action = request.action.value
                 if request.action is ActionKind.RESOLVE:
                     if not request.field:
                         raise ValueError("field is required for RESOLVE")
@@ -217,12 +218,25 @@ def create_handler(
                         f"{request.field} set to {request.value!r}; "
                         f"workflow re-ran as {run.decision}."
                     )
+                elif request.action is ActionKind.VERIFY:
+                    if not request.values:
+                        raise ValueError("values are required for VERIFY")
+                    for field, value in request.values.items():
+                        payload = adapter.resolve(payload, field, value)
+                    run = adapter.run(payload)
+                    status = run.recommended_status
+                    event_action = "VERIFIED_CITATION"
+                    detail = (
+                        f"on Page {request.page_number}"
+                        if request.page_number
+                        else "ground truth confirmed"
+                    )
                 elif request.action is ActionKind.APPROVE:
                     status = CaseStatus.APPROVED
-                    detail = request.note or "Reviewer approved the workflow output."
+                    detail = request.note or "Workflow output accepted."
                 elif request.action is ActionKind.REJECT:
                     status = CaseStatus.REJECTED
-                    detail = request.note or "Reviewer rejected the workflow output."
+                    detail = request.note or "Workflow output rejected."
                 else:  # REOPEN
                     run = adapter.run(record.payload)
                     status = run.recommended_status
@@ -231,9 +245,14 @@ def create_handler(
                 updated = store.update(
                     case_id,
                     status=status,
-                    payload=payload if request.action is ActionKind.RESOLVE else None,
-                    action=request.action.value,
+                    payload=(
+                        payload
+                        if request.action in (ActionKind.RESOLVE, ActionKind.VERIFY)
+                        else None
+                    ),
+                    action=event_action,
                     detail=detail,
+                    actor="Lead FDE",
                 )
                 self._send_json(
                     200, _detail(updated, adapter).model_dump(mode="json")

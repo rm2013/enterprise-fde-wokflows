@@ -52,6 +52,7 @@ class CaseStatus(str, Enum):
 
 class ActionKind(str, Enum):
     RESOLVE = "RESOLVE"
+    VERIFY = "VERIFY"
     APPROVE = "APPROVE"
     REJECT = "REJECT"
     REOPEN = "REOPEN"
@@ -80,12 +81,20 @@ class CaseRecord(_Base):
 
 
 class EvidenceView(_Base):
-    """Verbatim source snippet backing a finding or RFI."""
+    """Verbatim source snippet backing a finding or RFI.
+
+    The first four fields are the machine citation; the remaining fields are
+    the reviewer-facing preview rendered in the evidence drawer.
+    """
 
     label: str
     source_doc_id: str
     page_number: int
     evidence_span: str
+    source_doc_name: str | None = None
+    section_label: str | None = None
+    highlighted_span: str | None = None
+    surrounding_page_text: str | None = None
 
 
 class RoutingView(_Base):
@@ -107,6 +116,9 @@ class FindingView(_Base):
     expected: str | None = None
     observed: str | None = None
     evidence: EvidenceView | None = None
+    #: Optional domain ordering; lower ranks are shown first. Adapters set it
+    #: when the workflow's reading order differs from exceptions-first.
+    sort_rank: int | None = None
 
 
 class RfiView(_Base):
@@ -145,6 +157,8 @@ class WorkflowRun(_Base):
     summary_line: str = ""
     evidence: list[EvidenceView] = Field(default_factory=list)
     routing: RoutingView | None = None
+    approve_label: str = "Approve"
+    reject_label: str = "Reject"
 
 
 class CaseSummary(_Base):
@@ -181,4 +195,8 @@ class ActionRequest(_Base):
     action: ActionKind
     field: str | None = None
     value: str | None = None
+    #: VERIFY only: field -> confirmed ground-truth value.
+    values: dict[str, str] | None = None
+    #: VERIFY only: source page the reviewer confirmed.
+    page_number: int | None = None
     note: str | None = None
