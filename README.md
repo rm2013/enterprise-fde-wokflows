@@ -13,3 +13,17 @@ pip install -e ".[dev]"
 cp .env.example .env
 pytest
 ```
+
+## HITL workflow console
+
+A registry-driven dashboard and workflow review screen for all three packages
+(standard library HTTP server, no extra web framework):
+
+```bash
+PYTHONPATH=packages/hitl-console/src:packages/facility-lease-readiness/src:packages/construction-draw-auditor/src:packages/site-grid-triage-engine/src:shared/src \
+  .venv/bin/python -m hitl_console --port 8080
+```
+
+Open http://127.0.0.1:8080. To add a workflow, implement an adapter in
+`packages/hitl-console/src/hitl_console/workflows.py` and register it in
+`default_adapters()` - the server and UI need no changes.

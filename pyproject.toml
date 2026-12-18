@@ -29,11 +29,13 @@ testpaths = [
     "packages/facility-lease-readiness/tests",
     "packages/construction-draw-auditor/tests",
     "packages/site-grid-triage-engine/tests",
+    "packages/hitl-console/tests",
 ]
 pythonpath = [
     "packages/facility-lease-readiness/src",
     "packages/construction-draw-auditor/src",
     "packages/site-grid-triage-engine/src",
+    "packages/hitl-console/src",
     "shared/src",
 ]
 

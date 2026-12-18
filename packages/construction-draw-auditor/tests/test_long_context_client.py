@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import os
 
 import pytest
-from draw_auditor.ingest.binder_assembler import assemble_binder
+from draw_auditor.ingest.binder_assembler import assemble_binder, render_binder_xml
 from draw_auditor.models.draw_schemas import DrawDocType, DrawDocument
-from draw_auditor.services.long_context_client import LongContextClient, LongContextError
+from draw_auditor.services.long_context_client import (
+    LongContextClient,
+    LongContextError,
+    prepare_binder_prompt,
+    prepare_prompt,
+)
 
 
 def test_100k_tokens_route_to_long_context():
@@ -131,3 +137,47 @@ def test_live_3_7m_token_completion():
     response = LongContextClient().complete("x" * (3_700_000 * 4))
     assert response.route_tier == "LONG_CONTEXT"
     assert response.content
+
+
+def test_prepare_binder_prompt_writes_inspectable_files(tmp_path):
+    binder = assemble_binder(
+        [
+            DrawDocument(
+                doc_id="contract-01",
+                doc_type=DrawDocType.MASTER_CONTRACT,
+                title="Prime contract",
+                page_count=2,
+                text="contract terms",
+            )
+        ],
+        project_id="PROJ-1",
+        draw_number=3,
+        required_doc_types=(),
+    )
+    prepared = prepare_binder_prompt(
+        binder, "Audit this draw.", directory=tmp_path, stem="draw-03"
+    )
+    assert prepared.prompt_path == tmp_path / "draw-03.prompt.txt"
+    assert prepared.binder_path is not None
+    assert prepared.binder_path.read_text(encoding="utf-8") == render_binder_xml(binder)
+    assert prepared.prompt.startswith("Audit this draw.")
+    assert prepared.manifest_path is not None
+    manifest = json.loads(prepared.manifest_path.read_text(encoding="utf-8"))
+    assert manifest["project_id"] == "PROJ-1"
+    assert manifest["draw_number"] == 3
+    assert manifest["route_tier"] == "STANDARD"
+    assert "api_key" not in manifest
+
+
+def test_complete_prepared_sends_the_saved_prompt(tmp_path):
+    seen: dict[str, str] = {}
+
+    def chat(client, model, messages):
+        seen["prompt"] = messages[-1]["content"]
+        return "ok"
+
+    prepared = prepare_prompt("saved prompt", directory=tmp_path)
+    response = LongContextClient(chat=chat).complete_prepared(prepared)
+    assert seen["prompt"] == "saved prompt"
+    assert response.content == "ok"
+    assert response.estimated_tokens == 3

@@ -9,9 +9,11 @@ model in tests and never touches the network there.
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from shared.model_router import RouteTier, get_routed_client
@@ -24,6 +26,9 @@ __all__ = [
     "LongContextClient",
     "LongContextError",
     "LongContextResponse",
+    "PreparedPrompt",
+    "prepare_binder_prompt",
+    "prepare_prompt",
 ]
 
 #: ``(client, model, messages) -> content``. Injectable so tests can run offline.
@@ -70,13 +75,92 @@ class LongContextResponse:
     estimated_tokens: int
 
 
-def _make_default_chat(max_output_tokens: int | None) -> ChatCallable:
+@dataclass(frozen=True)
+class PreparedPrompt:
+    """A prompt materialized on disk so it can be inspected before sending."""
+
+    prompt_path: Path
+    estimated_tokens: int
+    binder_path: Path | None = None
+    manifest_path: Path | None = None
+
+    @property
+    def prompt(self) -> str:
+        return self.prompt_path.read_text(encoding="utf-8")
+
+
+def prepare_prompt(
+    prompt: str,
+    *,
+    directory: str | Path,
+    stem: str = "request",
+) -> PreparedPrompt:
+    """Write ``prompt`` to ``<directory>/<stem>.prompt.txt`` and return it."""
+    target = Path(directory)
+    target.mkdir(parents=True, exist_ok=True)
+    prompt_path = target / f"{stem}.prompt.txt"
+    prompt_path.write_text(prompt, encoding="utf-8")
+    return PreparedPrompt(prompt_path=prompt_path, estimated_tokens=estimate_tokens(prompt))
+
+
+def prepare_binder_prompt(
+    binder: DrawBinder,
+    instruction: str,
+    *,
+    directory: str | Path,
+    stem: str = "draw",
+) -> PreparedPrompt:
+    """Materialize the exact binder XML, prompt and manifest for later sending.
+
+    The manifest records routing metadata only - never credentials.
+    """
+    target = Path(directory)
+    target.mkdir(parents=True, exist_ok=True)
+    binder_xml = render_binder_xml(binder)
+    binder_path = target / f"{stem}.binder.xml"
+    binder_path.write_text(binder_xml, encoding="utf-8")
+
+    prepared = prepare_prompt(
+        f"{instruction.strip()}\n\n{binder_xml}", directory=target, stem=stem
+    )
+    estimated_tokens = binder.total_token_estimate + estimate_tokens(instruction)
+    manifest_path = target / f"{stem}.manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "project_id": binder.project_id,
+                "draw_number": binder.draw_number,
+                "total_token_estimate": binder.total_token_estimate,
+                "route_tier": binder.route_tier,
+                "estimated_prompt_tokens": estimated_tokens,
+                "instruction": instruction,
+                "prompt_file": prepared.prompt_path.name,
+                "binder_file": binder_path.name,
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return PreparedPrompt(
+        prompt_path=prepared.prompt_path,
+        estimated_tokens=estimated_tokens,
+        binder_path=binder_path,
+        manifest_path=manifest_path,
+    )
+
+
+def _make_default_chat(
+    max_output_tokens: int | None, temperature: float | None
+) -> ChatCallable:
     def chat(client: Any, model: str, messages: list[dict[str, str]]) -> str:
         request: dict[str, Any] = {
             "model": model,
             "messages": messages,
-            "temperature": 0,
         }
+        if temperature is not None:
+            request["temperature"] = temperature
         if max_output_tokens is not None:
             request["max_tokens"] = max_output_tokens
         response = client.chat.completions.create(**request)
@@ -95,6 +179,7 @@ class LongContextClient:
         chat: ChatCallable | None = None,
         timeout_seconds: float | None = None,
         max_output_tokens: int | None = None,
+        temperature: float | None = None,
     ) -> None:
         if token_threshold <= 0:
             raise ValueError("token_threshold must be positive")
@@ -111,7 +196,8 @@ class LongContextClient:
         if resolved_max is not None and resolved_max <= 0:
             raise ValueError("max_output_tokens must be positive")
         self._max_output_tokens: int | None = resolved_max
-        self._chat = chat or _make_default_chat(self._max_output_tokens)
+        self._temperature = temperature
+        self._chat = chat or _make_default_chat(self._max_output_tokens, temperature)
 
     @property
     def timeout_seconds(self) -> float:
@@ -150,6 +236,12 @@ class LongContextClient:
             model=model,
             route_tier=route_tier,
             estimated_tokens=tokens,
+        )
+
+    def complete_prepared(self, prepared: PreparedPrompt) -> LongContextResponse:
+        """Send a prompt that was previously materialized on disk."""
+        return self.complete(
+            prepared.prompt, estimated_tokens=prepared.estimated_tokens
         )
 
     def audit_binder(self, binder: DrawBinder, instruction: str) -> LongContextResponse:

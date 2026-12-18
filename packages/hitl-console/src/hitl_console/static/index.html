@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>HITL Workflow Console</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand"><span class="logo">◆</span> HITL Workflow Console</div>
+      <div class="subtitle">Human-in-the-loop review for deterministic audit workflows</div>
+    </header>
+    <main class="layout">
+      <aside class="sidebar">
+        <div class="sidebar-head">
+          <h2>Workflow cases</h2>
+          <span id="case-count" class="pill">0</span>
+        </div>
+        <div id="case-list" class="case-list"></div>
+      </aside>
+      <section id="detail" class="detail">
+        <div class="empty">Select a workflow case to review.</div>
+      </section>
+    </main>
+    <script src="/app.js"></script>
+  </body>
+</html>
