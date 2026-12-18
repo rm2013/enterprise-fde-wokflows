@@ -24,6 +24,7 @@ PYTHONPATH=packages/hitl-console/src:packages/facility-lease-readiness/src:packa
   .venv/bin/python -m hitl_console --port 8080
 ```
 
-Open http://127.0.0.1:8080. To add a workflow, implement an adapter in
+Open http://127.0.0.1:8080. See [DEMO.md](DEMO.md) for a scripted walkthrough
+across all three workflows. To add a workflow, implement an adapter in
 `packages/hitl-console/src/hitl_console/workflows.py` and register it in
 `default_adapters()` - the server and UI need no changes.

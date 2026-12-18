@@ -13,6 +13,9 @@ from collections.abc import Iterable
 from datetime import UTC, datetime
 
 from site_triage.models.triage_schemas import (
+    MAX_DISTANCE_TO_SUBSTATION_MILES,
+    MAX_LEASE_EXPIRATION_MONTHS,
+    MIN_ACREAGE,
     ParcelAssessment,
     ParcelInput,
     SiteClassification,
@@ -25,6 +28,24 @@ from site_triage.services.spatial_filter import hard_filter_parcels
 __all__ = ["run_triage_pipeline"]
 
 
+def _stage_one_failures(parcel: ParcelInput) -> list[str]:
+    """Name every Stage 1 limit the parcel missed, with its actual value."""
+    failures: list[str] = []
+    if parcel.acreage < MIN_ACREAGE:
+        failures.append(f"acreage {parcel.acreage:f} ac < {MIN_ACREAGE:f} ac")
+    if parcel.lease_expiration_months > MAX_LEASE_EXPIRATION_MONTHS:
+        failures.append(
+            f"lease {parcel.lease_expiration_months} mo > "
+            f"{MAX_LEASE_EXPIRATION_MONTHS} mo"
+        )
+    if parcel.distance_to_substation_miles > MAX_DISTANCE_TO_SUBSTATION_MILES:
+        failures.append(
+            f"distance {parcel.distance_to_substation_miles:f} mi > "
+            f"{MAX_DISTANCE_TO_SUBSTATION_MILES:f} mi"
+        )
+    return failures
+
+
 def _stage_one_reject(parcel: ParcelInput) -> ParcelAssessment:
     return ParcelAssessment(
         parcel_id=parcel.parcel_id,
@@ -32,8 +53,9 @@ def _stage_one_reject(parcel: ParcelInput) -> ParcelAssessment:
         classification=SiteClassification.REJECT,
         flags=[TriageFlag.HARD_FILTER_FAILED],
         reason=(
-            "Failed Stage 1 hard filter: requires acreage >= 10.0, "
-            "lease_expiration_months <= 36 and distance_to_substation_miles <= 3.0."
+            f"{parcel.parcel_id} failed Stage 1 hard filter: "
+            + ", ".join(_stage_one_failures(parcel))
+            + "."
         ),
     )
 

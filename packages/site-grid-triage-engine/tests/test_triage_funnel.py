@@ -173,6 +173,23 @@ def test_pipeline_orders_assessments_and_records_stage_one_rejects():
     assert report.counts_by_classification[SiteClassification.REJECT] == 2
 
 
+def test_stage_one_reject_names_actual_values_and_failed_limits():
+    report = run_triage_pipeline(
+        [
+            parcel("SMALL", acreage="9.99"),
+            parcel("LONG-LEASE", lease_months=48),
+            parcel("FAR", distance="3.01"),
+        ],
+        generated_at=GENERATED_AT,
+    )
+    reasons = {assessment.parcel_id: assessment.reason for assessment in report.assessments}
+    assert "SMALL failed Stage 1 hard filter: acreage 9.99 ac < 10.0 ac." == reasons["SMALL"]
+    assert "LONG-LEASE failed Stage 1 hard filter: lease 48 mo > 36 mo." == reasons[
+        "LONG-LEASE"
+    ]
+    assert "FAR failed Stage 1 hard filter: distance 3.01 mi > 3.0 mi." == reasons["FAR"]
+
+
 def test_pipeline_is_deterministic():
     parcels = [parcel("A"), parcel("B", water=WaterStatus.MORATORIUM)]
     first = run_triage_pipeline(parcels, generated_at=GENERATED_AT)

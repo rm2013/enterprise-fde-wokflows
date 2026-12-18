@@ -147,6 +147,8 @@ def test_low_confidence_extraction_escalates():
         if finding.rule_id == RULE_EXTRACTION_CONFIDENCE
     )
     assert finding.status is RequirementStatus.ESCALATED
+    assert "facility readiness dossier" in finding.message
+    assert "draw" not in finding.message
 
     # Boundary: exactly 0.85 is trusted, one hundredth below is not.
     boundary = evaluate_extraction_confidence(facts(confidence="0.85"))

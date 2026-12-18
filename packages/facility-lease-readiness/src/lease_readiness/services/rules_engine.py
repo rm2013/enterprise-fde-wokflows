@@ -392,7 +392,7 @@ def evaluate_extraction_confidence(
             message=(
                 f"Extraction confidence {_fmt(confidence)} is below the "
                 f"{_fmt(CONFIDENCE_THRESHOLD)} threshold; human verification is required "
-                "before this draw is trusted."
+                "before this facility readiness dossier is trusted."
             ),
             observed=confidence,
             basis=basis,

@@ -11,6 +11,8 @@ from typing import Any
 import pytest
 from hitl_console.server import create_server
 from hitl_console.store import CaseStore
+from hitl_console.workflows import SiteTriageAdapter
+from shared.model_router import route_tier
 
 
 @pytest.fixture()
@@ -106,6 +108,8 @@ def test_draw_missing_prior_waiver_resolution_flips_to_approved(console_url):
     assert status == 200
     assert detail["run"]["decision"] == "HOLD_FOR_RFI"
     assert "lien_waiver" in detail["run"]["resolve_fields"]
+    waiver_action = next(a for a in detail["actions"] if a["field"] == "lien_waiver")
+    assert waiver_action["requires_value"] is False
 
     status, updated = call(
         console_url,
@@ -168,6 +172,75 @@ def test_site_triage_case_exposes_funnel_metrics(console_url):
     _, detail = call(console_url, "/api/cases/site-001")
     assert detail["run"]["metrics"]["Parcels"] == "3"
     assert detail["run"]["metrics"]["Passed hard filter"] == "2"
+
+
+def test_no_viable_site_case_is_auto_rejected_and_read_only(console_url):
+    _, detail = call(console_url, "/api/cases/site-002")
+    assert detail["case"]["status"] == "AUTO_REJECTED"
+    assert detail["run"]["decision"] == "NO_VIABLE_PARCELS"
+    assert detail["actions"] == []
+
+
+def test_site_rejection_rows_show_expected_and_observed():
+    adapter = SiteTriageAdapter()
+    case = next(c for c in adapter.seed_cases() if c.case_id == "site-002")
+    finding = adapter.run(case.payload).findings[0]
+    assert finding.expected == ">= 10.0 ac, <= 36 mo lease, <= 3.0 mi"
+    assert finding.observed == "9 ac, 48 mo lease, 4.0 mi"
+    assert "acreage 9 ac < 10.0 ac" in finding.message
+
+
+def test_draw_financials_are_currency_formatted(console_url):
+    _, detail = call(console_url, "/api/cases/draw-003")
+    metrics = detail["run"]["metrics"]
+    assert metrics["Contract sum"] == "$1,000,000.00"
+    assert metrics["Retainage"] == "$11,500.00"
+    variance = next(f for f in detail["run"]["findings"] if f["status"] == "VARIANCE")
+    assert variance["expected"].startswith("$")
+    assert variance["observed"].startswith("$")
+
+
+def test_sidebar_summary_line_counts_checks(console_url):
+    _, cases = call(console_url, "/api/cases")
+    by_id = {case["case_id"]: case for case in cases}
+    assert by_id["draw-003"]["summary_line"] == "12/14 checks passed • 2 variances"
+    assert by_id["fac-001"]["summary_line"] == "3/4 checks passed • 1 missing data"
+
+
+def test_resolve_actions_use_operational_labels(console_url):
+    _, detail = call(console_url, "/api/cases/fac-003")
+    labels = [a["label"] for a in detail["actions"] if a["kind"] == "RESOLVE"]
+    assert labels == ["Verify & Override Extraction"]
+
+    _, draw_detail = call(console_url, "/api/cases/draw-003")
+    draw_labels = [a["label"] for a in draw_detail["actions"] if a["kind"] == "RESOLVE"]
+    assert "Request Revised G702 / Override Retainage" in draw_labels
+
+
+def test_facility_fixture_uses_realistic_clear_height(console_url):
+    _, detail = call(console_url, "/api/cases/fac-002")
+    assert detail["run"]["metrics"]["Usable clear height (ft)"] == "34"
+
+
+def test_facility_evidence_has_page_level_citations(console_url):
+    _, detail = call(console_url, "/api/cases/fac-003")
+    evidence = detail["run"]["evidence"]
+    assert {item["page_number"] for item in evidence} == {4, 6, 7, 9}
+    assert all(item["source_doc_id"] == "lease-001" for item in evidence)
+
+
+def test_routing_pill_reports_tier_and_model(console_url):
+    _, detail = call(console_url, "/api/cases/fac-003")
+    routing = detail["run"]["routing"]
+    assert routing["tier"] == "STANDARD"
+    assert routing["estimated_tokens"] > 0
+    assert routing["model"]
+
+
+def test_route_tier_boundary_matches_long_context_threshold():
+    assert route_tier(99_999) == "STANDARD"
+    assert route_tier(100_000) == "LONG_CONTEXT"
+    assert route_tier(4_000_000) == "LONG_CONTEXT"
 
 
 def test_unknown_case_returns_404(console_url):

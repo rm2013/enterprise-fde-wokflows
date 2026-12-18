@@ -21,9 +21,11 @@ __all__ = [
     "CaseRecord",
     "CaseStatus",
     "CaseSummary",
+    "EvidenceView",
     "FindingView",
     "HitlAction",
     "RfiView",
+    "RoutingView",
     "WorkflowRun",
     "WorkflowSummary",
     "WorkflowType",
@@ -45,6 +47,7 @@ class CaseStatus(str, Enum):
     NEEDS_HITL = "NEEDS_HITL"
     APPROVED = "APPROVED"
     REJECTED = "REJECTED"
+    AUTO_REJECTED = "AUTO_REJECTED"
 
 
 class ActionKind(str, Enum):
@@ -76,6 +79,23 @@ class CaseRecord(_Base):
     updated_at: datetime
 
 
+class EvidenceView(_Base):
+    """Verbatim source snippet backing a finding or RFI."""
+
+    label: str
+    source_doc_id: str
+    page_number: int
+    evidence_span: str
+
+
+class RoutingView(_Base):
+    """Model-routing decision shown in the console header."""
+
+    tier: str
+    model: str
+    estimated_tokens: int
+
+
 class FindingView(_Base):
     """Display-ready finding from any workflow."""
 
@@ -86,6 +106,7 @@ class FindingView(_Base):
     message: str
     expected: str | None = None
     observed: str | None = None
+    evidence: EvidenceView | None = None
 
 
 class RfiView(_Base):
@@ -96,6 +117,7 @@ class RfiView(_Base):
     subject: str | None = None
     question: str
     missing_fields: list[str] = Field(default_factory=list)
+    evidence: EvidenceView | None = None
 
 
 class HitlAction(_Base):
@@ -106,6 +128,7 @@ class HitlAction(_Base):
     kind: ActionKind
     field: str | None = None
     description: str = ""
+    requires_value: bool = True
 
 
 class WorkflowRun(_Base):
@@ -119,6 +142,9 @@ class WorkflowRun(_Base):
     rfis: list[RfiView] = Field(default_factory=list)
     metrics: dict[str, str] = Field(default_factory=dict)
     resolve_fields: list[str] = Field(default_factory=list)
+    summary_line: str = ""
+    evidence: list[EvidenceView] = Field(default_factory=list)
+    routing: RoutingView | None = None
 
 
 class CaseSummary(_Base):
@@ -130,6 +156,7 @@ class CaseSummary(_Base):
     status: CaseStatus
     decision: str
     summary: str
+    summary_line: str
     updated_at: datetime
 
 

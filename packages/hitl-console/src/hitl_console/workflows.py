@@ -13,11 +13,14 @@ Adding a workflow means writing one adapter and registering it in
 
 from __future__ import annotations
 
+import json
+from collections.abc import Callable
 from copy import deepcopy
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any, Protocol
 
+from draw_auditor.ingest.binder_assembler import estimate_tokens
 from draw_auditor.models import draw_schemas as draw
 from draw_auditor.services.ledger_reconciler import (
     RULE_LIEN_WAIVER_CONTINUITY,
@@ -33,6 +36,7 @@ from lease_readiness.services.rules_engine import (
     resolve_panel_amps,
 )
 from lease_readiness.workflow.orchestrator import run_readiness_workflow
+from shared.model_router import route_tier, routed_model
 from site_triage.models import triage_schemas as triage
 from site_triage.workflow.triage_pipeline import run_triage_pipeline
 
@@ -40,8 +44,10 @@ from hitl_console.models import (
     CaseEvent,
     CaseRecord,
     CaseStatus,
+    EvidenceView,
     FindingView,
     RfiView,
+    RoutingView,
     WorkflowRun,
     WorkflowType,
 )
@@ -79,6 +85,71 @@ def _fmt(value: Any) -> str:
     return str(value)
 
 
+def _fmt_money(value: Any) -> str:
+    """Currency for financial values: ``$1,000,000.00``."""
+    if value is None:
+        return "missing"
+    amount = value if isinstance(value, Decimal) else Decimal(str(value))
+    return f"${amount:,.2f}"
+
+
+def _routing(estimated_tokens: int) -> RoutingView:
+    tier = route_tier(estimated_tokens)
+    return RoutingView(
+        tier=tier, model=routed_model(tier), estimated_tokens=estimated_tokens
+    )
+
+
+def _payload_tokens(payload: dict[str, Any]) -> int:
+    return estimate_tokens(json.dumps(payload, default=str, sort_keys=True))
+
+
+_EXCEPTION_STATUSES = frozenset({"VARIANCE", "UNSATISFIED", "MISSING_DATA", "ESCALATED"})
+
+
+def _checks_line(findings: list[FindingView]) -> str:
+    """Two-line sidebar copy: ``12/14 checks passed • 2 variances``."""
+    total = len(findings)
+    if total == 0:
+        return "No checks"
+    exceptions = [f for f in findings if f.status in _EXCEPTION_STATUSES]
+    bits: list[str] = []
+    variances = sum(1 for f in exceptions if f.status in ("VARIANCE", "UNSATISFIED"))
+    missing = sum(1 for f in exceptions if f.status == "MISSING_DATA")
+    escalated = sum(1 for f in exceptions if f.status == "ESCALATED")
+    if variances:
+        bits.append(f"{variances} variance{'s' if variances != 1 else ''}")
+    if missing:
+        bits.append(f"{missing} missing data")
+    if escalated:
+        bits.append(f"{escalated} escalated")
+    line = f"{total - len(exceptions)}/{total} checks passed"
+    return f"{line} • {', '.join(bits)}" if bits else line
+
+
+def _unique_evidence(items: list[EvidenceView]) -> list[EvidenceView]:
+    seen: set[tuple[str, int, str]] = set()
+    unique: list[EvidenceView] = []
+    for item in items:
+        key = (item.source_doc_id, item.page_number, item.evidence_span)
+        if key not in seen:
+            seen.add(key)
+            unique.append(item)
+    return unique
+
+
+def _basis_evidence(label: str, basis: Any) -> EvidenceView | None:
+    span = getattr(basis, "source_span", None)
+    if span is None:
+        return None
+    return EvidenceView(
+        label=label,
+        source_doc_id=span.source_doc_id,
+        page_number=span.page_number,
+        evidence_span=span.evidence_span,
+    )
+
+
 def _case(
     case_id: str,
     workflow_type: WorkflowType,
@@ -100,7 +171,9 @@ def _case(
     )
 
 
-def _finding_view(finding: Any) -> FindingView:
+def _finding_view(
+    finding: Any, *, fmt_value: Callable[[Any], str] = _fmt
+) -> FindingView:
     expected = getattr(finding, "expected", None)
     if expected is None:
         expected = getattr(finding, "required", None)
@@ -111,8 +184,9 @@ def _finding_view(finding: Any) -> FindingView:
         status=finding.status.value,
         severity=finding.severity.value,
         message=finding.message,
-        expected=_fmt(expected) if expected is not None else None,
-        observed=_fmt(observed) if observed is not None else None,
+        expected=fmt_value(expected) if expected is not None else None,
+        observed=fmt_value(observed) if observed is not None else None,
+        evidence=_basis_evidence(finding.rule_id, getattr(finding, "basis", None)),
     )
 
 
@@ -123,6 +197,7 @@ def _rfi_view(rfi: Any) -> RfiView:
         subject=rfi.subject,
         question=rfi.question,
         missing_fields=list(rfi.missing_fields),
+        evidence=_basis_evidence(rfi.rule_id, getattr(rfi, "basis", None)),
     )
 
 
@@ -141,26 +216,56 @@ _FACILITY_FIELD_MAP = {
 }
 
 
-def _lease_citation() -> lease.Citation:
-    return lease.Citation(
+_LEASE_CITATIONS = {
+    "requested_ev_chargers": lease.Citation(
+        source_doc_id="lease-001",
+        page_number=6,
+        evidence_span=(
+            "Tenant may install up to four (4) Level 2 EV chargers in the parking area."
+        ),
+    ),
+    "lease_stated_panel_amps": lease.Citation(
+        source_doc_id="lease-001",
+        page_number=7,
+        evidence_span=(
+            "Landlord shall provide 200 A, 208/120 V electrical service to the premises."
+        ),
+    ),
+    "clear_height_ft": lease.Citation(
+        source_doc_id="lease-001",
+        page_number=9,
+        evidence_span=(
+            "Warehouse clear height is thirty-six (36) feet under the roof deck."
+        ),
+    ),
+    "required_clear_height_ft": lease.Citation(
         source_doc_id="lease-001",
         page_number=4,
-        evidence_span="Demo lease excerpt.",
-    )
+        evidence_span=(
+            "Tenant requires a minimum clear height of eight (8) feet for racking."
+        ),
+    ),
+}
 
 
-def _lease_evidence(value: Any) -> lease.EvidenceField:
-    return lease.EvidenceField(value=value, citation=_lease_citation())
+def _lease_evidence(field: str, value: Any) -> lease.EvidenceField:
+    return lease.EvidenceField(value=value, citation=_LEASE_CITATIONS[field])
 
 
 def _facility_facts(payload: dict[str, Any]) -> lease.ExtractedLeaseFacts:
     confidence = payload.get("confidence")
     return lease.ExtractedLeaseFacts(
         lease_id=payload.get("lease_id", "lease-001"),
-        requested_ev_chargers=_lease_evidence(payload.get("chargers")),
-        lease_stated_panel_amps=_lease_evidence(payload.get("lease_panel_amps")),
-        clear_height_ft=_lease_evidence(payload.get("clear_height_ft")),
-        required_clear_height_ft=_lease_evidence(payload.get("required_clear_height_ft")),
+        requested_ev_chargers=_lease_evidence(
+            "requested_ev_chargers", payload.get("chargers")
+        ),
+        lease_stated_panel_amps=_lease_evidence(
+            "lease_stated_panel_amps", payload.get("lease_panel_amps")
+        ),
+        clear_height_ft=_lease_evidence("clear_height_ft", payload.get("clear_height_ft")),
+        required_clear_height_ft=_lease_evidence(
+            "required_clear_height_ft", payload.get("required_clear_height_ft")
+        ),
         extraction_confidence=(
             Decimal(str(confidence)) if confidence not in (None, "") else Decimal("0.95")
         ),
@@ -170,6 +275,24 @@ def _facility_facts(payload: dict[str, Any]) -> lease.ExtractedLeaseFacts:
             document_token_estimate=1200,
         ),
     )
+
+
+def _facility_evidence(facts: lease.ExtractedLeaseFacts) -> list[EvidenceView]:
+    fields = [
+        ("EV chargers", facts.requested_ev_chargers),
+        ("Panel rating (lease)", facts.lease_stated_panel_amps),
+        ("Clear height (lease)", facts.clear_height_ft),
+        ("Required clear height", facts.required_clear_height_ft),
+    ]
+    return [
+        EvidenceView(
+            label=f"{label}: {_fmt(field.value)}",
+            source_doc_id=field.citation.source_doc_id,
+            page_number=field.citation.page_number,
+            evidence_span=field.citation.evidence_span,
+        )
+        for label, field in fields
+    ]
 
 
 def _facility_spec(payload: dict[str, Any]) -> lease.FacilitySpec:
@@ -198,7 +321,7 @@ class FacilityReadinessAdapter:
             "chargers": 4,
             "lease_panel_amps": None,
             "certified_panel_amps": 200,
-            "clear_height_ft": 10,
+            "clear_height_ft": 36,
             "required_clear_height_ft": 8,
             "confidence": "0.95",
         }
@@ -219,7 +342,7 @@ class FacilityReadinessAdapter:
                 "EV readiness - clean quote",
                 CaseStatus.APPROVED,
                 base,
-                "4 chargers (160 A), certified 200 A panel, 10 ft clear height.",
+                "4 chargers (160 A), certified 200 A panel, 36 ft clear height.",
                 now,
             ),
             _case(
@@ -234,8 +357,9 @@ class FacilityReadinessAdapter:
         ]
 
     def run(self, payload: dict[str, Any]) -> WorkflowRun:
+        facts = _facility_facts(payload)
         report = run_readiness_workflow(
-            _facility_facts(payload), _facility_spec(payload), generated_at=_now()
+            facts, _facility_spec(payload), generated_at=_now()
         )
         recommended = (
             CaseStatus.APPROVED
@@ -256,12 +380,13 @@ class FacilityReadinessAdapter:
         clear_height = resolve_clear_height_ft(
             payload.get("clear_height_ft"), payload.get("certified_clear_height_ft")
         )
+        findings = [_finding_view(finding) for finding in report.findings]
         return WorkflowRun(
             decision=report.decision.value,
             summary=report.summary,
             recommended_status=recommended,
             flags=[flag.value for flag in report.flags],
-            findings=[_finding_view(finding) for finding in report.findings],
+            findings=findings,
             rfis=[_rfi_view(rfi) for rfi in report.rfis],
             metrics={
                 "EV load (A)": _fmt(ev_amps),
@@ -274,6 +399,11 @@ class FacilityReadinessAdapter:
                 "Extraction confidence": _fmt(payload.get("confidence")),
             },
             resolve_fields=resolve_fields,
+            summary_line=_checks_line(findings),
+            evidence=_facility_evidence(facts),
+            routing=_routing(
+                facts.meta.document_token_estimate + _payload_tokens(payload)
+            ),
         )
 
     def resolve(
@@ -544,19 +674,35 @@ class DrawAuditAdapter:
                 add(f"line:{finding.subject}:current_billed")
 
         pay = _draw_package(payload).pay_application
+        findings = [
+            _finding_view(finding, fmt_value=_fmt_money)
+            for finding in report.findings
+        ]
         return WorkflowRun(
             decision=report.decision.value,
             summary=report.summary,
             recommended_status=recommended,
-            findings=[_finding_view(finding) for finding in report.findings],
+            findings=findings,
             rfis=[_rfi_view(rfi) for rfi in report.rfis],
             metrics={
-                "Contract sum": _fmt(pay.contract_sum),
-                "Total billed": _fmt(pay.total_completed_and_stored),
-                "Retainage": _fmt(pay.retainage),
-                "Current payment due": _fmt(pay.current_payment_due),
+                "Contract sum": _fmt_money(pay.contract_sum),
+                "Total billed": _fmt_money(pay.total_completed_and_stored),
+                "Retainage": _fmt_money(pay.retainage),
+                "Current payment due": _fmt_money(pay.current_payment_due),
             },
             resolve_fields=resolve_fields,
+            summary_line=_checks_line(findings),
+            evidence=_unique_evidence(
+                [
+                    evidence
+                    for evidence in (
+                        _basis_evidence(f.rule_id, getattr(f, "basis", None))
+                        for f in report.findings
+                    )
+                    if evidence is not None
+                ]
+            ),
+            routing=_routing(_payload_tokens(payload)),
         )
 
     def resolve(
@@ -677,7 +823,7 @@ class SiteTriageAdapter:
                 "site-002",
                 self.workflow_type,
                 "Parcel shortlist - nothing viable",
-                CaseStatus.NEEDS_HITL,
+                CaseStatus.AUTO_REJECTED,
                 {"parcels": all_rejected},
                 "Every candidate fails acreage, lease-term or distance limits.",
                 now,
@@ -687,16 +833,45 @@ class SiteTriageAdapter:
     def run(self, payload: dict[str, Any]) -> WorkflowRun:
         parcels = [_parcel_input(item) for item in payload.get("parcels", [])]
         report = run_triage_pipeline(parcels, generated_at=_now())
+        inputs = {parcel.parcel_id: parcel for parcel in parcels}
         counts = report.counts_by_classification
         decision = "SHORTLIST_READY" if report.passed_hard_filters else "NO_VIABLE_PARCELS"
         recommended = (
             CaseStatus.APPROVED
             if report.passed_hard_filters
-            else CaseStatus.NEEDS_HITL
+            else CaseStatus.AUTO_REJECTED
         )
         flags = sorted(
             {flag.value for assessment in report.assessments for flag in assessment.flags}
         )
+        findings: list[FindingView] = []
+        for assessment in report.assessments:
+            expected = observed = None
+            if not assessment.passed_hard_filters:
+                parcel = inputs[assessment.parcel_id]
+                expected = (
+                    f">= {triage.MIN_ACREAGE:f} ac, "
+                    f"<= {triage.MAX_LEASE_EXPIRATION_MONTHS} mo lease, "
+                    f"<= {triage.MAX_DISTANCE_TO_SUBSTATION_MILES:f} mi"
+                )
+                observed = (
+                    f"{parcel.acreage:f} ac, "
+                    f"{parcel.lease_expiration_months} mo lease, "
+                    f"{parcel.distance_to_substation_miles:f} mi"
+                )
+            elif assessment.microgrid_bridge_mw is not None:
+                observed = f"microgrid {_fmt(assessment.microgrid_bridge_mw)} MW"
+            findings.append(
+                FindingView(
+                    rule_id="PARCEL-CLASSIFICATION",
+                    subject=assessment.parcel_id,
+                    status=assessment.classification.value,
+                    severity="INFO" if assessment.passed_hard_filters else "WARNING",
+                    message=assessment.reason,
+                    expected=expected,
+                    observed=observed,
+                )
+            )
         return WorkflowRun(
             decision=decision,
             summary=(
@@ -705,21 +880,12 @@ class SiteTriageAdapter:
             ),
             recommended_status=recommended,
             flags=flags,
-            findings=[
-                FindingView(
-                    rule_id="PARCEL-CLASSIFICATION",
-                    subject=assessment.parcel_id,
-                    status=assessment.classification.value,
-                    severity="INFO" if assessment.passed_hard_filters else "WARNING",
-                    message=assessment.reason,
-                    observed=(
-                        f"microgrid {_fmt(assessment.microgrid_bridge_mw)} MW"
-                        if assessment.microgrid_bridge_mw
-                        else None
-                    ),
-                )
-                for assessment in report.assessments
-            ],
+            findings=findings,
+            summary_line=(
+                f"{report.passed_hard_filters}/{report.total_parcels} parcels passed "
+                "hard filter"
+            ),
+            routing=_routing(_payload_tokens(payload)),
             metrics={
                 "Parcels": str(report.total_parcels),
                 "Passed hard filter": str(report.passed_hard_filters),

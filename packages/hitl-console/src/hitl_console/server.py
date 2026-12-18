@@ -45,15 +45,45 @@ _CONTENT_TYPES = {
 }
 
 
+_RESOLVE_LABELS = {
+    "confidence": "Verify & Override Extraction",
+    "pay_app_retainage": "Request Revised G702 / Override Retainage",
+    "lien_waiver": "Request Missing Lien Waiver",
+    "certified_panel_amps": "Provide Certified Panel Amps",
+    "lease_panel_amps": "Provide Lease Panel Amps",
+    "clear_height_ft": "Provide Clear Height",
+    "certified_clear_height_ft": "Provide Certified Clear Height",
+    "required_clear_height_ft": "Provide Required Clear Height",
+}
+
+
+def _resolve_label(field: str) -> str:
+    if field in _RESOLVE_LABELS:
+        return _RESOLVE_LABELS[field]
+    if field.startswith("line:"):
+        _, line_number, attribute = field.split(":", 2)
+        return f"Correct G703 line {line_number} {attribute.replace('_', ' ')}"
+    return f"Provide {field.replace('_', ' ')}"
+
+
 def _actions_for(run: WorkflowRun, status: CaseStatus) -> list[HitlAction]:
+    if status is CaseStatus.AUTO_REJECTED:
+        # Deterministic hard-filter rejections are read-only: there is no
+        # human decision to make on a parcel that never reached Stage 2.
+        return []
     if status in (CaseStatus.OPEN, CaseStatus.NEEDS_HITL):
         actions = [
             HitlAction(
                 action_id=f"resolve:{field}",
-                label=f"Provide {field}",
+                label=_resolve_label(field),
                 kind=ActionKind.RESOLVE,
                 field=field,
-                description="Supply the missing or corrected value; the workflow re-runs.",
+                description=(
+                    "Supply the missing or corrected value; the workflow re-runs."
+                    if field != "lien_waiver"
+                    else "Generate the missing waiver from the prior draw and re-run."
+                ),
+                requires_value=field != "lien_waiver",
             )
             for field in run.resolve_fields
         ]
@@ -98,6 +128,7 @@ def _summary(record: Any, adapter: WorkflowAdapter) -> CaseSummary:
         status=record.status,
         decision=run.decision,
         summary=run.summary,
+        summary_line=run.summary_line,
         updated_at=record.updated_at,
     )
 
