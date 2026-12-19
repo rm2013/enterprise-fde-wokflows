@@ -9,6 +9,8 @@ import urllib.request
 from typing import Any
 
 import pytest
+from hitl_console.models import EvidenceView
+from hitl_console.pdf import render_evidence_pdf
 from hitl_console.server import create_server
 from hitl_console.store import CaseStore
 from hitl_console.workflows import SiteTriageAdapter
@@ -343,6 +345,55 @@ def test_verify_requires_confirmed_values(console_url):
     )
     assert status == 400
     assert "values" in body["error"]
+
+
+def _evidence(text: str, span: str) -> EvidenceView:
+    return EvidenceView(
+        label="test",
+        source_doc_id="lease-001",
+        page_number=42,
+        evidence_span=span,
+        source_doc_name="LEASE-ORD-104.pdf",
+        section_label="Exhibit B",
+        highlighted_span=span,
+        surrounding_page_text=text,
+    )
+
+
+def test_evidence_pdf_is_a_valid_single_page_document():
+    pdf = render_evidence_pdf(
+        _evidence("EXHIBIT B\n\nThe panel is rated 200 A.", "200 A")
+    )
+    assert pdf.startswith(b"%PDF-1.4")
+    assert pdf.rstrip().endswith(b"%%EOF")
+    assert b"/Type /Catalog" in pdf
+    assert b"1 0.91 0.64 rg" in pdf  # amber highlight rectangle
+    assert b"LEASE-ORD-104.pdf" in pdf
+    assert b"Page 42" in pdf
+    assert b"/Count 1" in pdf
+
+
+def test_evidence_pdf_paginates_long_pages():
+    text = "\n".join(f"line {index}" for index in range(120))
+    pdf = render_evidence_pdf(_evidence(text, "line 5"))
+    assert b"/Count 3" in pdf
+
+
+def test_evidence_pdf_endpoint_serves_the_cited_page(console_url):
+    with urllib.request.urlopen(
+        console_url + "/api/cases/fac-003/evidence.pdf?rule=EXTRACTION-CONFIDENCE"
+    ) as response:
+        body = response.read()
+        assert response.status == 200
+        assert response.headers["Content-Type"] == "application/pdf"
+    assert body.startswith(b"%PDF-1.4")
+    assert b"LEASE-ORD-104.pdf" in body
+
+
+def test_evidence_pdf_endpoint_rejects_unknown_findings(console_url):
+    with pytest.raises(urllib.error.HTTPError) as error:
+        urllib.request.urlopen(console_url + "/api/cases/fac-003/evidence.pdf?rule=NOPE")
+    assert error.value.code == 404
 
 
 def test_draw_financials_are_currency_formatted(console_url):

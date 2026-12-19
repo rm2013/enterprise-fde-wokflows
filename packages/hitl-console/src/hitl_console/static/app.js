@@ -248,8 +248,15 @@ function openEvidenceDrawer(record, run, finding, actions) {
       </div>
     </div>
     <section class="page-viewer">
-      <div class="page-viewer-label">${esc(evidence.source_doc_name || evidence.source_doc_id)} · page ${esc(evidence.page_number)}</div>
-      <div class="page-text">${highlightSpan(pageText, span)}</div>
+      <div class="pdf-toolbar">
+        <span class="pdf-toolbar-title">${esc(evidence.source_doc_name || evidence.source_doc_id)} · page ${esc(evidence.page_number)}</span>
+        <a class="pdf-open" href="${esc(pdfUrl(record.case_id, finding))}" target="_blank" rel="noopener">Open PDF ↗</a>
+      </div>
+      <iframe class="pdf-frame" title="PDF preview of ${esc(evidence.source_doc_id)} page ${esc(evidence.page_number)}" src="${esc(pdfUrl(record.case_id, finding))}"></iframe>
+      <details class="pdf-text">
+        <summary>Extracted page text with citation highlight</summary>
+        <div class="page-text">${highlightSpan(pageText, span)}</div>
+      </details>
     </section>
     ${verificationForm(record, run, actions, evidence.page_number)}
   `);
@@ -265,6 +272,12 @@ function docViewerHead(evidence) {
   return `<div class="doc-viewer-head">${parts
     .map((part) => `<span>${esc(part)}</span>`)
     .join('<span class="doc-sep">•</span>')}</div>`;
+}
+
+function pdfUrl(caseId, finding) {
+  const params = new URLSearchParams({ rule: finding.rule_id });
+  if (finding.subject) params.set("subject", finding.subject);
+  return `/api/cases/${encodeURIComponent(caseId)}/evidence.pdf?${params.toString()}`;
 }
 
 function highlightSpan(text, span) {

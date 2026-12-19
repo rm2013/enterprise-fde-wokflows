@@ -19,7 +19,7 @@ from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from hitl_console.models import (
     ActionKind,
@@ -32,6 +32,7 @@ from hitl_console.models import (
     WorkflowSummary,
     WorkflowType,
 )
+from hitl_console.pdf import render_evidence_pdf
 from hitl_console.store import CaseStore
 from hitl_console.workflows import WorkflowAdapter, default_adapters
 
@@ -169,6 +170,10 @@ def create_handler(
                             for record in store.list_cases()
                         ],
                     )
+                elif path.startswith("/api/cases/") and path.endswith(
+                    "/evidence.pdf"
+                ):
+                    self._serve_evidence_pdf(path)
                 elif path.startswith("/api/cases/"):
                     case_id = path.rstrip("/").rsplit("/", 1)[-1]
                     record = store.get(case_id)
@@ -267,6 +272,39 @@ def create_handler(
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length) if length else b"{}"
             return json.loads(raw)
+
+        def _serve_evidence_pdf(self, path: str) -> None:
+            """Render one finding's source page as a PDF preview."""
+            case_id = path[len("/api/cases/") : -len("/evidence.pdf")].strip("/")
+            record = store.get(case_id)
+            if record is None:
+                self._send_json(404, {"error": f"case {case_id!r} not found"})
+                return
+            query = parse_qs(urlparse(self.path).query)
+            rule_id = (query.get("rule") or [None])[0]
+            subject = (query.get("subject") or [None])[0]
+            run = registry[record.workflow_type].run(record.payload)
+            finding = next(
+                (
+                    item
+                    for item in run.findings
+                    if item.rule_id == rule_id
+                    and (subject is None or item.subject == subject)
+                ),
+                None,
+            )
+            if finding is None or finding.evidence is None:
+                self._send_json(
+                    404, {"error": "no evidence for the requested finding"}
+                )
+                return
+            body = render_evidence_pdf(finding.evidence)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/pdf")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Disposition", 'inline; filename="evidence.pdf"')
+            self.end_headers()
+            self.wfile.write(body)
 
         def _serve_static(self, name: str) -> None:
             path = _STATIC_DIR / name

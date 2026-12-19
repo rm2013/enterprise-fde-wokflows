@@ -44,9 +44,10 @@ resolving cases.
   with a citation opens the slide-over evidence drawer.
 
 - **Evidence drawer:** document viewer header
-  (`LEASE-ORD-104.pdf • Page 42 • Exhibit B`), the surrounding page text with
-  the verbatim cited span highlighted in amber, and - on NEEDS_HITL cases -
-  editable extracted fields with `Confirm Ground Truth & Re-Run Rules`.
+  (`LEASE-ORD-104.pdf • Page 42 • Exhibit B`), an embedded PDF of the cited
+  page with the verbatim span highlighted in amber (and the extracted text as
+  a fallback below), plus - on NEEDS_HITL cases - editable extracted fields
+  with `Confirm Ground Truth & Re-Run Rules`.
 - **RFIs:** missing fields requested from the submitter, with page-level
   evidence when available.
 - **Audit trail:** timestamped state transitions.
